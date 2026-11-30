@@ -21,12 +21,47 @@ from agent.credential_vault import Credential
 
 _DEFAULT_COMMAND = "show running-config"
 _LLDP_COMMAND = "show lldp neighbors detail"
+
+# The sbin directories a non-interactive SSH session does not always put on PATH. OpenSSH gives a
+# non-login session its compiled-in default PATH, which on Debian is
+# "/usr/local/bin:/usr/bin:/bin:/usr/games" for a non-root user: no sbin at all. So a bare ``sshd``,
+# ``sysctl`` or ``postconf`` (all /usr/sbin) is "command not found" there, and a reader account read
+# as an empty capture that made every control it served abstain (seen live on a Debian mail host,
+# 2026-11-30). Appended, never prepended, so a binary the host already resolves keeps winning.
+_SBIN_PATH_PREFIX = 'PATH="$PATH:/usr/local/sbin:/usr/sbin:/sbin"; '
+
+
+def _linux_host_command(command: str) -> str:
+    """``command`` with the sbin directories appended to PATH, for a LINUX HOST read only. Never wrap a
+    network-device command (``show running-config``, ``show lldp ...``): a device CLI is not a POSIX
+    shell and would reject the assignment."""
+    return _SBIN_PATH_PREFIX + command
+
+
 # OpenSSH's own dump of its EFFECTIVE configuration (defaults, Include and Match already resolved).
 # Read-only like every other command here: it prints config, it changes none. The host tier of the
 # credentialed collector reads this instead of a network device's running-config.
-_SSHD_EFFECTIVE_COMMAND = "sshd -T"
+#
+# WHY THE FALLBACK. ``sshd -T`` loads the host keys before it prints anything, and the host PRIVATE
+# keys are root-only (0600), so for the least-privilege reader account this collector is meant to use
+# it exits "sshd: no hostkeys available -- exiting." with empty stdout, and all eight server.ssh.*
+# controls abstained on every host (seen live 2026-11-30, Ubuntu 24.04 / Debian 12 / Debian 13). sshd
+# also accepts a host key whose private half lives in an agent: with ``HostKeyAgent`` pointing at a
+# reachable socket it loads only the world-readable PUBLIC key (``/etc/ssh/ssh_host_*_key.pub``) and
+# carries on. ``-T`` only prints configuration and exits, so nothing is ever signed and the agent holds
+# no key at all. So when plain ``sshd -T`` fails, start a transient ssh-agent as the reader, point
+# HostKeyAgent at it, print, and kill the agent again (``ssh-agent -k``), leaving no process behind.
+# The output is the same effective dump plus one ``hostkeyagent <socket>`` line, which no control
+# reads. stderr is discarded so an error line never reaches the parser. A host whose sshd_config is
+# itself root-only (the RHEL family ships it 0600) still fails both attempts and abstains honestly.
+_SSHD_EFFECTIVE_COMMAND = _linux_host_command(
+    "sshd -T 2>/dev/null || { "
+    'eval "$(ssh-agent -s)" >/dev/null 2>&1; '
+    'sshd -T -o HostKeyAgent="$SSH_AUTH_SOCK" 2>/dev/null; rc=$?; '
+    "ssh-agent -k >/dev/null 2>&1; exit $rc; }"
+)
 # The kernel's RUNNING network-stack settings. Read-only (``-a`` lists, it does not set).
-_SYSCTL_COMMAND = "sysctl -a"
+_SYSCTL_COMMAND = _linux_host_command("sysctl -a")
 # The account database (name:passwd:uid:gid:gecos:home:shell). Read-only enumeration; getent reads
 # the resolved database (files + any directory source) without the shadow hashes.
 _PASSWD_COMMAND = "getent passwd"
@@ -38,14 +73,16 @@ _LOCALADMIN_COMMAND = "getent passwd; echo '===GROUPS==='; getent group"
 _PKG_CONFIG_COMMAND = "cat /etc/dnf/dnf.conf"
 # The running host firewall posture (firewalld). Read-only queries; a host without firewalld prints a
 # shell error, which the parser reads as abstain (its absence is not a weakness on an SG-fronted host).
-_FIREWALL_STATE_COMMAND = "firewall-cmd --state 2>&1; echo '===LISTALL==='; firewall-cmd --list-all 2>&1"
+_FIREWALL_STATE_COMMAND = _linux_host_command(
+    "firewall-cmd --state 2>&1; echo '===LISTALL==='; firewall-cmd --list-all 2>&1"
+)
 # The dnf-automatic updater configuration (rpm/dnf hosts). Read-only file read; an absent file abstains.
 _PKG_AUTO_COMMAND = "cat /etc/dnf/automatic.conf"
 # The host's auditd service state (the Linux security audit log). Read-only systemctl queries; a host
 # with no auditd unit prints a "No such file"/"not-found" line, which the parser abstains on (we
 # cannot assert "security logging disabled" on a host that ships logs through journald/rsyslog to a
 # SIEM instead). The ``is-enabled`` read confirms the unit exists; ``is-active`` reads whether it runs.
-_AUDITD_STATE_COMMAND = (
+_AUDITD_STATE_COMMAND = _linux_host_command(
     "systemctl is-enabled auditd 2>&1; echo '===ACTIVE==='; systemctl is-active auditd 2>&1"
 )
 # The NFS server's export table (``/etc/exports`` plus any drop-ins). Read-only file read; a host that
@@ -67,7 +104,10 @@ _POSTGRES_HBA_COMMAND = (
 # abstains on rather than reading as a mail server with a missing directive.
 _POSTFIX_MAIN_CF_COMMAND = "cat /etc/postfix/main.cf 2>/dev/null"
 # The Postfix server version (just the value, e.g. "3.7.11"), for the mail-lifecycle control.
-_POSTFIX_VERSION_COMMAND = "postconf -h mail_version 2>/dev/null"
+# ``postconf`` is /usr/sbin, which a non-root reader's non-login PATH lacks on Debian, so without the
+# sbin prefix the read was "command not found" (hidden by the 2>/dev/null) and the control abstained
+# on a perfectly readable mail host (seen live 2026-11-30).
+_POSTFIX_VERSION_COMMAND = _linux_host_command("postconf -h mail_version 2>/dev/null")
 # MySQL / MariaDB server config, from the common Debian/RHEL locations and their conf.d drop-ins (only
 # the ones that exist are read; the rest glob to nothing). Read-only file reads; a host with no MySQL
 # yields empty output, which the parser abstains on rather than reading as a database with a missing
