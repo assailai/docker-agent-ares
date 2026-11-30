@@ -110,7 +110,12 @@ def test_manager_holds_llm_hosts_and_idle_grace() -> None:
         assert manager._llm_hosts == set()
         # Idle grace: the tunnel is still up immediately after the last hunt.
         assert manager._task is not None and not manager._task.done()
-        await asyncio.sleep(0.15)
+        # Poll rather than sleep a fixed margin. A single `await asyncio.sleep(0.15)`
+        # against a 0.05s grace leaves only 100ms of slack, which a loaded or cold CI
+        # runner can miss; polling asserts the same thing without pinning the schedule.
+        deadline = asyncio.get_running_loop().time() + 5.0
+        while manager._task is not None and asyncio.get_running_loop().time() < deadline:
+            await asyncio.sleep(0.01)
         assert manager._task is None
         manager.stop()
 

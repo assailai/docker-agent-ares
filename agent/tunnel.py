@@ -510,6 +510,10 @@ class TunnelClient:
         taking the first record would be the same as not checking. The guard can filter a mixed
         answer instead of refusing it only because nothing it drops is ever dialled.
 
+        A pushed local-model endpoint short-circuits ALL of the above, before the first line of
+        it: :meth:`_llm_addresses` answers instead, and it is strictly tighter (no operator-scope
+        widening, registered networks only). See :meth:`_is_llm_destination`.
+
         Returning concrete addresses (not the name) is what keeps the check and the connect on the
         same destination. ALL of them are returned, in the resolver's order, so ``_open`` can try
         the next when the first is dead: a name whose first A record is black-holed, or whose AAAA
@@ -844,6 +848,11 @@ class TunnelManager:
 
     async def _stop_after_idle(self) -> None:
         await asyncio.sleep(self._idle_seconds)
+        # Drop the handle BEFORE stop(), which cancels whatever _stop_task holds. Without
+        # this that is this very task, so the grace period cancelled itself on the way out
+        # and ended up reported as cancelled rather than finished. The teardown happened
+        # either way; this just stops it being a self-cancel.
+        self._stop_task = None
         self.stop()
 
     def stop(self) -> None:
