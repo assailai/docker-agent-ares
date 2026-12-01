@@ -463,11 +463,13 @@ async def _heartbeat_loop(state: AgentState, tunnel: TunnelManager) -> None:
             _apply_auto_rescan(resp.get("auto_rescan"), state=state)
             tunnel.sync(
                 bool(resp.get("tunnel_required")),
-                _allowed_hosts(resp.get("tunnel_allowed_hosts")),
+                allowed_hosts=_allowed_hosts(resp.get("tunnel_allowed_hosts")),
                 # The addresses an operator put in this agent's scope. Read from the same beat and
                 # parsed by the same fail-closed helper: a malformed field must cost the tunnel
                 # nothing and widen it by nothing.
-                _allowed_hosts(resp.get("scoped_hosts")),
+                scoped_hosts=_allowed_hosts(resp.get("scoped_hosts")),
+                # local BYOM model endpoints (host:port) for live hunts on this agent (ARES-2424)
+                llm_hosts=_allowed_hosts(resp.get("llm_hosts")),
             )
             _apply_operational_mode(resp.get("operational_mode"))
             if resp.get("restart_requested"):

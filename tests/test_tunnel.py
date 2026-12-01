@@ -359,9 +359,9 @@ def test_concurrent_opens_do_not_block_each_other(monkeypatch: pytest.MonkeyPatc
 def test_manager_sync_replaces_the_pushed_host_set_in_place() -> None:
     manager = TunnelManager("ws://x", "tok", ["10.0.0.0/24"], ssl_context=None)
     shared = manager._allowed_hosts
-    manager.sync(False, ["Bank.Internal.", "  ", "staging.acme.com"])
+    manager.sync(False, allowed_hosts=["Bank.Internal.", "  ", "staging.acme.com"])
     assert shared == {"bank.internal", "staging.acme.com"}
-    manager.sync(False, [])
+    manager.sync(False, allowed_hosts=[])
     assert shared == set()
     assert shared is manager._allowed_hosts  # the live client holds this same object
 
@@ -855,7 +855,7 @@ def test_scoped_hosts_reach_a_live_tunnel_without_a_reconnect() -> None:
     )
     shared = manager._scoped_hosts
 
-    manager.sync(False, (), ("10.20.1.50",))
+    manager.sync(False, scoped_hosts=("10.20.1.50",))
 
     assert shared is manager._scoped_hosts  # same object: a live client sees the update
     assert manager._scoped_hosts == {"10.20.1.50"}
