@@ -95,6 +95,9 @@ _RESOLVE_TIMEOUT = 15.0
 _ARES_OPEN_TIMEOUT_S = 30.0
 _RECONNECT_BACKOFF_MIN = 1.0
 _RECONNECT_BACKOFF_MAX = 30.0
+# how long the tunnel stays up after the last hunt that needs it ends. A hunt on a local model
+# dials in bursts between model calls, and closing between them would cost a reconnect per call.
+_TUNNEL_IDLE_GRACE_S = 120.0
 # Startup rehearsal of the data plane (see probe). Bounded so a network that blackholes the
 # upgrade costs one slow startup rather than hanging the agent before it comes online.
 _PROBE_TIMEOUT = 15.0
@@ -192,11 +195,10 @@ def parse_llm_host(entry: str) -> tuple[str, int] | None:
     (ARES-2424). A malformed entry widens nothing: it is dropped here, and the
     registered-network rule remains the only way in.
     """
-    raw = entry.strip().lower().rstrip(".")
-    host, sep, port_raw = raw.rpartition(":")
+    host, sep, port_raw = entry.strip().rpartition(":")
+    host = host.strip("[]")
     if not sep or not host:
         return None
-    host = host.strip("[]")
     try:
         port = int(port_raw)
     except ValueError:
@@ -389,8 +391,8 @@ class TunnelClient:
         # Shared with the manager and mutated in place, exactly like ``allowed_hosts``: an address
         # added in the dashboard reaches a live tunnel on the next beat, without a reconnect.
         self._scoped_hosts = scoped_hosts if scoped_hosts is not None else set()
-        # Exact local-model endpoints (host, port) ares pushed for live hunts.
-        # Shared and mutated in place like the sets above (ARES-2424).
+        # exact local-model endpoints (host, port) ares pushed for live hunts, shared and
+        # mutated in place like the sets above (ARES-2424).
         self._llm_hosts = llm_hosts if llm_hosts is not None else set()
         self._pins = pins if pins is not None else HostPins()
         self._writers: dict[int, asyncio.StreamWriter] = {}
@@ -761,7 +763,7 @@ class TunnelManager:
         *,
         ssl_context: ssl.SSLContext | None,
         pins: HostPins | None = None,
-        idle_seconds: float = 120.0,
+        idle_seconds: float = _TUNNEL_IDLE_GRACE_S,
     ) -> None:
         self._url = url
         self._token = token
@@ -794,6 +796,7 @@ class TunnelManager:
     def sync(
         self,
         required: bool,
+        *,
         allowed_hosts: Iterable[str] = (),
         scoped_hosts: Iterable[str] = (),
         llm_hosts: Iterable[str] = (),
@@ -825,40 +828,40 @@ class TunnelManager:
         self._llm_hosts.update(llm)
         running = self._task is not None and not self._task.done()
         if required:
-            if self._stop_task is not None and not self._stop_task.done():
-                self._stop_task.cancel()
-                self._stop_task = None
+            self._cancel_idle_stop()
             if not running:
                 logger.info("internal hunt active; opening data-plane tunnel")
                 self._task = asyncio.create_task(self._supervise())
         elif running:
-            # Idle grace (ARES-2424): an LLM-only hunt dials in bursts, so the
-            # tunnel is held briefly after the last hunt requiring it ends
-            # rather than torn down and reopened between model calls. A new
-            # requirement cancels the pending close.
-            if self._stop_task is None or self._stop_task.done():
-                logger.info(
-                    "no hunt active; closing data-plane tunnel in %.0fs unless needed again",
-                    self._idle_seconds,
-                )
-                try:
-                    self._stop_task = asyncio.create_task(self._stop_after_idle())
-                except RuntimeError:
-                    self.stop()
+            self._schedule_idle_stop()
+
+    def _schedule_idle_stop(self) -> None:
+        """Close the tunnel after the idle grace, unless a hunt needs it again first (ARES-2424)."""
+        if self._stop_task is not None and not self._stop_task.done():
+            return
+        logger.info(
+            "no hunt active; closing data-plane tunnel in %.0fs unless needed again",
+            self._idle_seconds,
+        )
+        try:
+            self._stop_task = asyncio.create_task(self._stop_after_idle())
+        except RuntimeError:  # no running loop to wait on, so close now as before the grace
+            self.stop()
+
+    def _cancel_idle_stop(self) -> None:
+        if self._stop_task is not None and not self._stop_task.done():
+            self._stop_task.cancel()
+        self._stop_task = None
 
     async def _stop_after_idle(self) -> None:
         await asyncio.sleep(self._idle_seconds)
-        # Drop the handle BEFORE stop(), which cancels whatever _stop_task holds. Without
-        # this that is this very task, so the grace period cancelled itself on the way out
-        # and ended up reported as cancelled rather than finished. The teardown happened
-        # either way; this just stops it being a self-cancel.
+        # drop the handle before stop(), which cancels whatever _stop_task holds: otherwise
+        # this very task cancels itself on the way out and reads as cancelled, not finished.
         self._stop_task = None
         self.stop()
 
     def stop(self) -> None:
-        if self._stop_task is not None and not self._stop_task.done():
-            self._stop_task.cancel()
-        self._stop_task = None
+        self._cancel_idle_stop()
         if self._task is not None:
             self._task.cancel()
             self._task = None

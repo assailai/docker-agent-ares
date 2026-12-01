@@ -103,10 +103,10 @@ def test_manager_holds_llm_hosts_and_idle_grace() -> None:
         manager = TunnelManager(
             "ws://x", "tok", ["10.0.0.0/24"], ssl_context=None, idle_seconds=0.05
         )
-        manager.sync(True, [], [], ["10.0.0.8:8000", "junk"])
+        manager.sync(True, llm_hosts=["10.0.0.8:8000", "junk"])
         assert manager._llm_hosts == {("10.0.0.8", 8000)}
         assert manager._task is not None
-        manager.sync(False, [], [], [])
+        manager.sync(False)
         assert manager._llm_hosts == set()
         # Idle grace: the tunnel is still up immediately after the last hunt.
         assert manager._task is not None and not manager._task.done()
