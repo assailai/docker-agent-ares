@@ -93,9 +93,16 @@ RUN addgroup -g ${GID} ares && adduser -u ${UID} -G ares -h /app -s /sbin/nologi
     && touch /host-hosts && chmod 444 /host-hosts
 
 WORKDIR /app
-COPY --chown=ares:ares agent/ ./agent/
-COPY --chown=ares:ares scripts/entrypoint.sh ./entrypoint.sh
-RUN chmod 550 /app/entrypoint.sh && chown -R ares:ares /app
+# Root-owned and unwritable by the account that runs the agent, so a foothold in the container
+# cannot rewrite the code it will be restarted into. It used to be `COPY --chown=ares:ares` plus
+# `chown -R ares:ares /app`, and `chmod 550` bought nothing against that: the owner can chmod it
+# back, and owning the directory means any file in it can be unlinked and recreated. /app is on
+# PYTHONPATH, so a planted sitecustomize.py would have run on every interpreter start.
+#
+# /data stays the one writable location, which is all the agent needs.
+COPY agent/ ./agent/
+COPY scripts/entrypoint.sh ./entrypoint.sh
+RUN chown -R root:root /app && chmod -R a-w /app && chmod 555 /app/entrypoint.sh
 
 ENV PYTHONPATH=/app \
     PYTHONUNBUFFERED=1 \

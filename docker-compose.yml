@@ -78,6 +78,13 @@ services:
       # - ARES_HOST_ALIASES=sso.acme.internal=10.1.2.3,portal.acme.internal=10.1.2.4
       #     Pin a name the host's resolver will not answer. Only needed when the pin is not already
       #     in this host's /etc/hosts (mounted above).
+    # Behind the image's own ownership of /app: with the layer read-only too, a foothold has
+    # nowhere on the execution path to write, so "restart the container" means what operators are
+    # told it means. /data is a volume and stays writable; /tmp is a tmpfs because a read-only
+    # root leaves no scratch space.
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=64m
     restart: unless-stopped
 
   ares-updater:
