@@ -22,7 +22,14 @@ from pathlib import Path
 import pytest
 
 from agent import dial_guard
-from agent.dial_guard import Forbidden, Refused, canonical_address, forbidden_class, vet
+from agent.dial_guard import (
+    Forbidden,
+    Refused,
+    canonical_address,
+    forbidden_class,
+    needs_local_evidence,
+    vet,
+)
 from agent.hostpins import HostPins
 from agent.tunnel import _OPEN_ERR, _OPEN_OK, TunnelClient, _decode
 
@@ -493,3 +500,115 @@ async def test_real_loopback_listener_is_reached_only_by_a_registered_literal(
         # the listener hangs up straight away, so the relay task sees EOF and ends on its own
         server.close()
         await server.wait_closed()
+
+
+# ── the metadata list, and the rule that does not depend on it ────────────────────────────────
+
+
+@pytest.mark.parametrize(
+    ("address", "provider"),
+    [
+        ("fd00:ec2::254", "AWS instance metadata"),
+        ("fd00:ec2::23", "AWS EKS Pod Identity"),
+        ("fd20:ce::254", "Google Compute Engine"),
+        ("fd00:42::42", "Scaleway"),
+        ("fd00:a9fe:a9fe::1", "Akamai (Linode)"),
+        ("fd00:c1::a9fe:a9fe", "Oracle Cloud"),
+        ("169.254.42.42", "Scaleway over IPv4"),
+        ("100.100.100.200", "Alibaba"),
+        ("169.254.169.254", "the one everybody knows"),
+    ],
+)
+def test_no_providers_metadata_endpoint_is_dialable(address: str, provider: str) -> None:
+    """Every cloud metadata endpoint this file knows of is refused, in both families.
+
+    The IPv4 ones were already refused by the link-local rule. The IPv6 ones are the gap: each
+    provider parks its endpoint inside ULA space, which is dialable as a class, so only being
+    named here refuses them.
+    """
+    assert forbidden_class(address) is not None, f"{provider} metadata is reachable"
+
+
+@pytest.mark.parametrize(
+    "address",
+    [
+        "fd00:dead:beef::1",  # an ordinary ULA host, the shape every IPv6 endpoint above has
+        "100.64.0.7",  # CGNAT, where Alibaba's metadata service lives
+    ],
+)
+def test_private_space_a_provider_could_hide_in_needs_this_agents_own_evidence(
+    address: str,
+) -> None:
+    """The structural half of the fix, which does not depend on the list above being complete.
+
+    An endpoint a provider stands up tomorrow lands in one of these two ranges, exactly as the
+    six above did, and this says so before anybody has read the announcement.
+    """
+    assert needs_local_evidence(address) is True
+
+
+@pytest.mark.parametrize("address", ["10.1.2.3", "172.16.0.9", "192.168.4.5"])
+def test_rfc1918_still_dials_on_a_pushed_approval_alone(address: str) -> None:
+    """The deliberate asymmetry: reaching the customer's own internal network is the whole job.
+
+    IPv4 private space is not in the evidence-needed set, so an operator naming a host the
+    agent's own detection never reached still works.
+    """
+    assert forbidden_class(address) is None
+    assert needs_local_evidence(address) is False
+
+
+@pytest.mark.parametrize(
+    ("address", "why"),
+    [
+        ("240.0.0.1", "reserved for future use, nothing routes it"),
+        ("192.0.0.8", "IETF protocol assignments"),
+        ("198.18.0.1", "benchmarking"),
+        ("100::1", "discard-only by definition"),
+    ],
+)
+def test_space_no_customer_host_lives_on_is_never_dialed(address: str, why: str) -> None:
+    assert forbidden_class(address) is Forbidden.RESERVED, why
+
+
+@pytest.mark.parametrize(
+    "address", ["192.0.2.10", "198.51.100.10", "203.0.113.10", "2001:db8::10"]
+)
+def test_documentation_space_stays_dialable_on_purpose(address: str) -> None:
+    """The deliberate hole in the rule above, pinned so nobody closes it as an oversight.
+
+    An estate that helped itself to the documentation ranges has real hosts there, and the
+    tunnel exists to reach a customer's hosts. They are still never SCANNED, because detection
+    only ever advertises inside RFC 1918.
+    """
+    assert forbidden_class(address) is None
+    assert needs_local_evidence(address) is False
+
+
+def test_an_unparseable_string_is_refused_rather_than_called_evidence_free() -> None:
+    """``needs_local_evidence`` answers False for a non-address, and the guard still refuses it.
+
+    Two rules, one of which must fire: a caller that checks only the evidence rule would
+    otherwise wave through a hostname handed in where an address belongs.
+    """
+    assert needs_local_evidence("sso.attacker.example") is False
+    assert forbidden_class("sso.attacker.example") is Forbidden.UNPARSEABLE
+
+
+def test_a_mapped_metadata_address_is_judged_as_the_address_it_is() -> None:
+    """Canonicalisation runs before both rules, so a second spelling carries nothing past them."""
+    assert forbidden_class("::ffff:100.100.100.200") is Forbidden.CLOUD_METADATA
+    assert needs_local_evidence("::ffff:100.64.0.7") is True
+
+
+def test_a_name_resolving_only_into_reserved_space_yields_no_address_to_dial() -> None:
+    with pytest.raises(Refused) as refusal:
+        vet("host.customer.example", ["240.0.0.1", "198.18.0.1"])
+    assert NEVER_DIALS in str(refusal.value)
+
+
+def test_a_mixed_answer_keeps_the_real_host_and_drops_the_metadata_one() -> None:
+    """The point of dropping rather than refusing: one bad record must not cost the whole name."""
+    vetted = vet("host.customer.example", ["fd20:ce::254", "10.1.2.3"])
+    assert vetted.addresses == ("10.1.2.3",)
+    assert vetted.dropped == (("fd20:ce::254", Forbidden.CLOUD_METADATA),)

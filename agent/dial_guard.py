@@ -15,8 +15,14 @@ here, with three rules applied to every address a pushed name yields, however th
   (Alibaba's 100.100.100.200 in CGNAT space, AWS's fd00:ec2::254 in ULA space, ...), unspecified
   (0.0.0.0/8 and ::, since a connect to 0.0.0.0 reaches the local host on Linux), multicast and
   broadcast. None of those is a host on the customer's network that an assessment could be for,
-  and each is a route to this host itself or to its cloud identity. Private space (RFC 1918, ULA,
-  CGNAT) stays dialable: reaching the customer's internal network is the reason the agent exists.
+  and each is a route to this host itself or to its cloud identity. Space no customer host is
+  routed on (240.0.0.0/4, benchmarking, discard-only) is refused with them. RFC 1918 stays
+  dialable: reaching the customer's internal network is the reason the agent exists.
+* **ULA and CGNAT need this agent's own evidence.** Every provider parks its IPv6 metadata
+  endpoint in ULA space, and the list of addresses below can only ever be as current as the last
+  person to read a provider's docs. So those two ranges are reachable when the operator's
+  ARES_NETWORKS or the agent's own detection covers them, and never on ares' word alone (see
+  :func:`needs_local_evidence`).
 * **An address is judged by what it really is.** ``::ffff:169.254.169.254`` is reduced to the IPv4
   address it maps before it is judged or dialled, and an IPv4 address embedded in IPv6 by NAT64,
   6to4 or the deprecated compatible form is judged too, so a second spelling cannot carry a
@@ -62,6 +68,10 @@ class Forbidden(StrEnum):
     LINK_LOCAL = "link-local"
     MULTICAST = "multicast"
     BROADCAST = "broadcast"
+    RESERVED = "reserved or special-purpose space"
+    # Not a property of the address but of how it was approved, so the refusal reads as "nothing
+    # on this agent covers it" rather than as "this address is bad".
+    UNEVIDENCED = "private space this agent has no local evidence for"
 
 
 # Cloud metadata and platform endpoints. Most sit in link-local space and are refused by that rule
@@ -79,6 +89,13 @@ CLOUD_METADATA_ADDRESSES: frozenset[IPAddress] = frozenset(
         "192.0.0.192",  # Oracle Cloud Classic metadata, inside 192.0.0.0/24
         "fd00:ec2::254",  # AWS instance metadata over IPv6, inside ULA space
         "fd00:ec2::23",  # AWS EKS Pod Identity over IPv6, inside ULA space
+        # The other providers' IPv6 endpoints. ULA space is dialable as a class, so only being
+        # named here refuses them.
+        "fd20:ce::254",  # Google Compute Engine metadata over IPv6
+        "fd00:42::42",  # Scaleway metadata over IPv6 (169.254.42.42 is its link-local IPv4)
+        "fd00:a9fe:a9fe::1",  # Akamai (Linode) metadata over IPv6
+        "fd00:c1::a9fe:a9fe",  # Oracle Cloud instance metadata over IPv6
+        "169.254.42.42",  # Scaleway metadata over IPv4, inside link-local
     )
 )
 
@@ -89,6 +106,27 @@ _LIMITED_BROADCAST = ipaddress.IPv4Address("255.255.255.255")
 # IPv6 prefixes that carry an IPv4 address in their low 32 bits.
 _NAT64_WELL_KNOWN = ipaddress.IPv6Network("64:ff9b::/96")
 _IPV4_COMPATIBLE = ipaddress.IPv6Network("::/96")
+
+# Space a destination may only reach on this agent's own evidence, never on ares' word alone.
+# The list above is hand-maintained; this rule does not depend on it being current, because a
+# metadata endpoint a provider adds tomorrow lands in ULA space like the ones above.
+#
+# IPv4 private space is deliberately not here: reaching 10/8, 172.16/12 and 192.168/16 is the
+# whole reason this agent exists.
+PEER_SCOPE_NEEDS_EVIDENCE: tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...] = (
+    ipaddress.IPv6Network("fc00::/7"),  # ULA: where every provider above parks its IPv6 endpoint
+    ipaddress.IPv4Network("100.64.0.0/10"),  # CGNAT: Alibaba's metadata service lives here
+)
+# Space no host is ever reachable on, whoever named it. Not the whole of IANA's special-purpose
+# registry: the documentation ranges are left out on purpose, because an estate that helped itself
+# to them has real hosts there and the tunnel exists to reach a customer's hosts. Detection never
+# advertises them, so they cannot be scanned either way.
+_SPECIAL_PURPOSE: tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...] = (
+    ipaddress.IPv4Network("240.0.0.0/4"),
+    ipaddress.IPv4Network("192.0.0.0/24"),
+    ipaddress.IPv4Network("198.18.0.0/15"),
+    ipaddress.IPv6Network("100::/64"),
+)
 
 
 def canonical_address(address: str) -> IPAddress | None:
@@ -135,6 +173,8 @@ def _classify(address: IPAddress) -> Forbidden | None:
         return Forbidden.LINK_LOCAL
     if address.is_multicast:
         return Forbidden.MULTICAST
+    if any(address in net for net in _SPECIAL_PURPOSE if net.version == address.version):
+        return Forbidden.RESERVED
     return None
 
 
@@ -158,6 +198,20 @@ def forbidden_class(address: str) -> Forbidden | None:
     if parsed is None:
         return Forbidden.UNPARSEABLE
     return _judge(parsed)
+
+
+def needs_local_evidence(address: str) -> bool:
+    """Whether ``address`` may only be dialled on this agent's own evidence of it.
+
+    ``ARES_NETWORKS`` and the networks the agent detected are evidence; a pushed scope entry or an
+    approved target name is not.
+    """
+    parsed = canonical_address(address)
+    if parsed is None:
+        return False  # not an address: forbidden_class already refuses it as UNPARSEABLE
+    return any(
+        parsed in net for net in PEER_SCOPE_NEEDS_EVIDENCE if net.version == parsed.version
+    )
 
 
 def summarize_addresses(addresses: Sequence[str]) -> str:
