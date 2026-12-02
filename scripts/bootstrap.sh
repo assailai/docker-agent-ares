@@ -324,8 +324,23 @@ cosign_ca_args() {
 # substituted updater then decides every later verification. It cannot forge a cosign signature,
 # so this is the check it could not pass.
 verify_image() {
-    local ref="$1" repo digest ca_dir
+    local ref="$1" repo digest ca_dir role wanted
     repo="$(repo_of "$ref")"
+    # Which image and which release this reference is meant to be, taken from the reference
+    # itself. cosign then has to find a signature carrying both, so a genuine signature over the
+    # wrong bytes (an older digest, or the other image's) no longer satisfies the check.
+    case "$repo" in
+        */ares-agent)   role="agent" ;;
+        */ares-updater) role="updater" ;;
+        *) error "$ref is not an Ares image"; return 1 ;;
+    esac
+    # the requested release, when the reference names one. A digest-only reference names none,
+    # and a branch or sha tag is not a release; the role annotation is still required in both.
+    wanted="${ref%%@*}"; wanted="${wanted##*:}"
+    case "$wanted" in
+        [0-9]*.[0-9]*.[0-9]*) ;;
+        *) wanted="" ;;
+    esac
     if ! "$RUNTIME" pull "$ref" >/dev/null 2>&1; then
         error "Could not pull $ref"
         return 1
@@ -352,7 +367,11 @@ verify_image() {
     fi
     cosign_args+=("$COSIGN_IMAGE" verify "$digest"
         --certificate-identity-regexp "$COSIGN_IDENTITY"
-        --certificate-oidc-issuer "$COSIGN_ISSUER")
+        --certificate-oidc-issuer "$COSIGN_ISSUER"
+        -a "ares.image=$role")
+    if [ -n "$wanted" ]; then
+        cosign_args+=(-a "ares.release=$wanted")
+    fi
     if ! "$RUNTIME" "${cosign_args[@]}" >/dev/null 2>&1; then
         return 1
     fi
