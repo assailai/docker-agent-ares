@@ -32,6 +32,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import binascii
+import contextlib
 import logging
 import re
 import socket
@@ -457,11 +458,22 @@ def _pick_ports(
     return chosen + spare[: limit - len(chosen)]
 
 
+# How long a probe waits for a peer to finish closing. A TLS teardown is a round trip the peer
+# has to answer, so an unbounded ``wait_closed`` let a host that handshakes and then goes silent
+# hold the probe for about 30s whatever its own timeout said, and stretch the whole batch with it.
+_CLOSE_TIMEOUT = 1.0
+
+
 async def _close(writer: asyncio.StreamWriter) -> None:
+    """Close a probe's transport without letting the peer decide how long that takes."""
     try:
         writer.close()
-        await writer.wait_closed()
-    except (OSError, ssl.SSLError, asyncio.TimeoutError, TimeoutError):
+        await asyncio.wait_for(writer.wait_closed(), timeout=_CLOSE_TIMEOUT)
+    except (asyncio.TimeoutError, TimeoutError):
+        # The transport is closing regardless; abort it so the socket is not left to the peer.
+        with contextlib.suppress(Exception):
+            writer.transport.abort()
+    except (OSError, ssl.SSLError):
         pass
 
 
@@ -482,6 +494,9 @@ class IdentityProbe:
     tls_timeout: float = 3.0
     http_timeout: float = 3.0
     netbios_timeout: float = 1.0
+    # Slack on top of the slowest source, so a host that behaves normally is never cut short by
+    # the per-host ceiling while a host that stalls still cannot hold the batch (see run).
+    host_ceiling_slack: float = 2.0
     # resolves an address to a pinned name (agent.hostpins.HostPins.reverse)
     hosts_file_lookup: Callable[[str], str | None] | None = None
     # what a cluster calls each address (agent.kubeinfo), read while the sweep runs
@@ -490,6 +505,17 @@ class IdentityProbe:
     # slow cluster API costs names rather than pushing the scan past its budget. None waits for
     # the read's own budget.
     kubernetes_wait: float | None = None
+
+    def host_allowance(self, probes: int) -> float:
+        """The longest one host's whole naming pass may take, however it behaves.
+
+        The sources run concurrently, so a well-behaved host costs roughly the slowest of them;
+        this sits above that, with a little room per extra port probe.
+        """
+        slowest = max(
+            self.dns_timeout, self.tls_timeout, self.http_timeout, self.netbios_timeout, 0.0
+        )
+        return slowest + _CLOSE_TIMEOUT + self.host_ceiling_slack + 0.1 * max(probes, 0)
 
     async def run(self, ip: str, services: dict[int, str]) -> HostEvidence:
         """Collect every enabled source for one host, concurrently.
@@ -535,13 +561,22 @@ class IdentityProbe:
         # NBSTAT is asked unconditionally when enabled rather than gated on 137 being open: 137 is
         # UDP and the port sweep is TCP-only, so it never appears in ``open_ports``.
         nb_task = netbios_name(ip, timeout=self.netbios_timeout) if self.netbios else _none()
-        results = await asyncio.gather(
-            ptr_task,
-            nb_task,
-            *(tls_certificate(ip, p, timeout=self.tls_timeout) for p in tls_ports),
-            *(http_probe(ip, p, timeout=self.http_timeout) for p in http_ports),
-            return_exceptions=True,
-        )
+        # A ceiling on the whole host, not only on each source: the naming allowance is checked
+        # between batches, so one stalling host is what stretches a batch past it.
+        try:
+            results = await asyncio.wait_for(
+                asyncio.gather(
+                    ptr_task,
+                    nb_task,
+                    *(tls_certificate(ip, p, timeout=self.tls_timeout) for p in tls_ports),
+                    *(http_probe(ip, p, timeout=self.http_timeout) for p in http_ports),
+                    return_exceptions=True,
+                ),
+                timeout=self.host_allowance(len(tls_ports) + len(http_ports)),
+            )
+        except (asyncio.TimeoutError, TimeoutError):
+            logger.debug("naming %s outlasted its per-host ceiling; reporting what it gave", ip)
+            return evidence
 
         evidence.ptr_name = _ok(results[0])
         evidence.netbios_name = _ok(results[1])
