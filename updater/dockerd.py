@@ -21,7 +21,7 @@ from pathlib import Path
 
 import httpx
 
-from updater.backend import Role, SelfInspection, UpdatePlan
+from updater.backend import AGENT_RELEASE_KEY, Role, SelfInspection, UpdatePlan
 from updater.config import UpdaterSettings
 
 logger = logging.getLogger("ares.updater.docker")
@@ -81,14 +81,33 @@ class DockerBackend:
             # predecessor is already removing itself
             docker.delete(f"/containers/{old_name}", params={"force": "true"})
 
+    def agent_release(self, settings: UpdaterSettings) -> str | None:
+        """The release label this updater stamped on the agent container when it created it.
+
+        Labels are fixed at creation and the agent holds no engine socket, so it cannot write it.
+        """
+        with _client() as docker:
+            resp = docker.get(f"/containers/{settings.container_name}/json")
+            if resp.status_code == 404:
+                return None
+            resp.raise_for_status()
+            labels = resp.json()["Config"].get("Labels") or {}
+        return labels.get(AGENT_RELEASE_KEY)
+
+    def reconcile(self, settings: UpdaterSettings) -> None:
+        """Nothing to finish: _swap_agent proves the replacement stays up before it commits, and
+        this process is not destroyed by its own change the way a Recreate sidecar is."""
+
     def apply(self, settings: UpdaterSettings, plan: UpdatePlan) -> bool:
-        if plan.agent and not self._swap_agent(settings, plan.agent):
+        if plan.agent and not self._swap_agent(settings, plan.agent, release=plan.release):
             return False  # the updater waits until the agent is on the target
         if plan.updater:
             self._hand_over(settings, plan.updater)
         return True
 
-    def _swap_agent(self, settings: UpdaterSettings, image_ref: str) -> bool:
+    def _swap_agent(
+        self, settings: UpdaterSettings, image_ref: str, *, release: str | None = None
+    ) -> bool:
         name = settings.container_name
         next_name = f"{name}-next"
         with _client() as docker:
@@ -107,6 +126,11 @@ class DockerBackend:
                 "Image": image_ref,
                 "HostConfig": _replayable_host_config(attrs["HostConfig"]),
             }
+            if release:
+                # what the downgrade floor reads, so it tracks the agent rather than this
+                # updater's baked release. Merged after _operator_config so an operator's own
+                # labels survive beside it.
+                body["Labels"] = {**body.get("Labels", {}), AGENT_RELEASE_KEY: release}
             cid = _create_and_start(docker, name=next_name, body=body)
 
             if not _stays_up(docker, cid):
