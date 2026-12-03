@@ -436,10 +436,21 @@ class TunnelClient:
 
         Always empty when no ARES_NETWORKS was set: the networks are then the agent's own
         detection, which moves on its own and was never a decision.
+
+        The ceiling is a statement about which INTERNAL segments this agent may reach, not a block
+        on the public internet. An approval route may legitimately admit a globally routable host
+        that is nowhere near the pinned networks, an interactive-login endpoint (Okta, Entra, a CDN)
+        being the case the exact-name rule was written for (ARES-2308). So a globally routable
+        address is never "outside the ceiling": only non-public addresses the pin does not cover are
+        refused, which is exactly "keep the agent off other internal segments".
         """
         if not self._networks_are_ceiling:
             return []
-        return [value for value in addresses if not self._in_allowed_networks(value)]
+        return [
+            value
+            for value in addresses
+            if not globally_routable(value) and not self._in_allowed_networks(value)
+        ]
 
     def _unevidenced(self, addresses: list[str]) -> list[str]:
         """Addresses this agent needs its own evidence for and does not have any.
@@ -850,7 +861,15 @@ class TunnelManager:
         """
         if self._networks_are_ceiling:
             # _redetect_loop does not run when ARES_NETWORKS is set; refusing here as well means
-            # no later caller can quietly widen the ceiling.
+            # no later caller can quietly widen the ceiling. Nothing SHOULD call this while pinned,
+            # so a call that would actually change the list is a bug upstream, not a quiet no-op.
+            if networks != self._allowed_networks:
+                logger.warning(
+                    "ignoring an attempt to change the tunnel's pinned networks from %s to %s; "
+                    "ARES_NETWORKS is a ceiling and nothing widens it",
+                    ", ".join(self._allowed_networks) or "none",
+                    ", ".join(networks) or "none",
+                )
             return
         if networks == self._allowed_networks:
             return

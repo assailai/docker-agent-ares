@@ -927,6 +927,17 @@ def test_inside_the_pinned_networks_still_dials() -> None:
     assert asyncio.run(client._approved_addresses("target.customer.example", 443)) == ["10.0.0.5"]
 
 
+def test_a_pinned_agent_still_reaches_an_approved_public_host() -> None:
+    """ARES_NETWORKS pins which INTERNAL segments the agent may reach; it is not a block on the
+    public internet. An approved interactive-login host on a public address (Okta, Entra, a CDN)
+    stays reachable through the tunnel even while pinned: that is the ARES-2308 case the exact-name
+    rule exists for. The ceiling keeps the agent off OTHER private segments, nothing more."""
+    client = _pinned(allowed_hosts={"login.okta.example"})
+    _stub_resolver(client, {"login.okta.example": ["93.184.216.34"]})
+
+    assert asyncio.run(client._approved_addresses("login.okta.example", 443)) == ["93.184.216.34"]
+
+
 def test_without_ares_networks_an_approval_still_widens() -> None:
     """Detected networks are evidence that moves on its own, never a decision, so they do not pin.
 
