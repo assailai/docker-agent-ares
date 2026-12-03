@@ -932,9 +932,10 @@ def test_the_enrollment_token_never_renders_in_a_log_or_repr() -> None:
         "http://localhost:8080",
         "https://host.docker.internal",
         "https://ares-api:8000",
-        "https://staging.assailai.com",
+        "https://staging.ares.assailai.com",  # the ares-v2 staging control plane
+        "https://sidewinder-staging.ares.assailai.com",  # the Sidewinder staging control plane
         "https://peregrine.ares.assailai.com",
-        "https://pr-42.assailai.com",  # the one pattern, anchored on a vendor-controlled apex
+        "https://pr-42.preview.ares.assailai.com",  # the one pattern, on the preview wildcard zone
     ],
 )
 def test_insecure_allowed_for_the_named_local_and_vendor_hosts(url: str) -> None:
@@ -956,7 +957,12 @@ def test_insecure_allowed_for_the_named_local_and_vendor_hosts(url: str) -> None
         "https://ares.staging.customer.example",  # ...including a real production self-host
         "https://box.local",  # .local is mDNS space anything on the LAN can answer for
         "https://anything.assailai.com",  # a suffix test covers a wildcard record added later
-        "https://pr-42.assailai.com.evil.net",  # the preview pattern is anchored at both ends
+        "https://pr-42.preview.ares.assailai.com.evil.net",  # the preview pattern is anchored at both ends
+        # names that do not exist in ares-v2 and used to be admitted by the wrong list:
+        "https://staging.assailai.com",  # the real host is staging.ares.assailai.com
+        "https://pr-42.assailai.com",  # the real host is pr-<n>.preview.ares.assailai.com
+        "https://pr-42.preview.assailai.com",  # missing the ares label
+        "https://prX.preview.ares.assailai.com",  # the number is required
     ],
 )
 def test_insecure_denied_for_production_and_foreign_hosts(url: str) -> None:

@@ -20,6 +20,7 @@ import resource
 import ssl
 import sys
 import time
+from pathlib import Path
 from urllib.parse import urlparse
 
 import httpx
@@ -87,12 +88,15 @@ _INSECURE_OK_HOSTS = (
     "::1",
     "host.docker.internal",
     "ares-api",  # the compose/k3d service name a local ares-v2 serves on
-    "staging.assailai.com",
+    "staging.ares.assailai.com",  # the ares-v2 staging control plane
+    "sidewinder-staging.ares.assailai.com",  # the Sidewinder staging control plane
     "peregrine.ares.assailai.com",
 )
-# The one pattern, anchored and fully spelled out: the per-PR preview environments. Not a suffix
-# test on .assailai.com, which would cover a wildcard record somebody adds later.
-_INSECURE_OK_PATTERN = re.compile(r"^pr-\d+\.assailai\.com$")
+# The one pattern, anchored and fully spelled out: the per-PR preview environments, which ares-v2
+# serves at pr-<n>.preview.ares.assailai.com (one single label under the preview wildcard zone).
+# Anchored at both ends so it is that host and nothing adjacent to it, not a suffix test on
+# .assailai.com, which would cover a wildcard record somebody adds later.
+_INSECURE_OK_PATTERN = re.compile(r"^pr-\d+\.preview\.ares\.assailai\.com$")
 # The networks reachability discovery last worked out, reported on every beat and refreshed on the
 # cadence in ARES_REACH_REFRESH_SECONDS. Module state for the same reason _cadence is: the heartbeat
 # loop and the re-detection task both need it, and threading it through every call between them
@@ -929,6 +933,54 @@ def _apply_auto_rescan(value: object, *, state: AgentState) -> None:
         )
 
 
+# Where the scan ceiling is kept across restarts. Without it, every restart reset _scope_bound to
+# the attached networks and reachability discovery took minutes to re-widen it, during which a task
+# for a routed network the agent HAD learned (and that ares still lists on agent.networks) was
+# refused with "scope refused". 3.17.0 restarts the whole fleet through auto-update, so every
+# default-scope agent would hit that window. It defends against the control plane, not against a
+# local foothold (a foothold could just ask reachability to widen the bound), so /data is fine.
+_SCOPE_BOUND_FILE = "scope-bound.json"
+
+
+def _scope_bound_path() -> Path:
+    return settings.data_dir / _SCOPE_BOUND_FILE
+
+
+def _load_scope_bound() -> None:
+    """Seed the scan ceiling from the last run's persisted value, so a restart keeps the routed
+    networks reachability discovery had already folded in. Best-effort: an absent or unreadable
+    file just means the bound starts from the attached networks, as it did before."""
+    try:
+        raw = _scope_bound_path().read_text()
+    except OSError:
+        return
+    try:
+        stored = json.loads(raw)
+    except ValueError:
+        logger.debug("ignoring an unreadable persisted scan ceiling at %s", _scope_bound_path())
+        return
+    if not isinstance(stored, list):
+        return
+    parsed, _ = _parse_networks([value for value in stored if isinstance(value, str)])
+    if parsed:
+        _scope_bound["networks"] = parsed
+        logger.info(
+            "Scan ceiling restored from the last run: %s.",
+            ", ".join(str(net) for net in parsed),
+        )
+
+
+def _persist_scope_bound() -> None:
+    """Write the current scan ceiling to /data so the next start does not begin narrower than this
+    one ended. Best-effort: a read-only or full /data costs the restart optimisation, nothing more."""
+    try:
+        _scope_bound_path().write_text(
+            json.dumps([str(net) for net in _scope_bound["networks"]])
+        )
+    except OSError as exc:
+        logger.debug("could not persist the scan ceiling to %s: %s", _scope_bound_path(), exc)
+
+
 def _widen_scope_bound(networks: list[str]) -> None:
     """Fold locally-derived networks into the ceiling scan tasks are held to. Never narrows it."""
     parsed, _ = _parse_networks(networks)
@@ -945,6 +997,7 @@ def _widen_scope_bound(networks: list[str]) -> None:
         "Scan ceiling widened to %s.",
         ", ".join(str(net) for net in _scope_bound["networks"]),
     )
+    _persist_scope_bound()
 
 
 def _publish_reachable(networks: list[str], tunnel: TunnelManager | None) -> None:
@@ -1306,8 +1359,11 @@ async def run() -> int:
         )
     else:
         logger.info("Scanning networks (scope=%s): %s", settings.scan_scope, ", ".join(networks))
-    # In place before the first task can arrive, not after the first probe answers. Reachability
-    # discovery widens it later.
+    # In place before the first task can arrive, not after the first probe answers. The last run's
+    # ceiling is restored first, so a restart keeps the routed networks reachability discovery had
+    # already learned rather than refusing tasks for them until it re-widens (minutes later); then
+    # the attached networks are folded in. Reachability discovery widens it further later.
+    _load_scope_bound()
     _widen_scope_bound(networks)
 
     state = await _enroll(networks)
