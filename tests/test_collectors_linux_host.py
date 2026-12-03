@@ -35,6 +35,7 @@ def test_planted_dump_reads_every_weak_setting() -> None:
     assert linux_host.parse_permit_empty_passwords(cfg) is True
     assert linux_host.parse_x11_forwarding_enabled(cfg) is True
     assert linux_host.parse_max_auth_tries(cfg) == 6
+    assert linux_host.parse_pq_kex_offered(cfg) is False
 
 
 def test_clean_dump_reads_every_hardened_setting() -> None:
@@ -44,6 +45,8 @@ def test_clean_dump_reads_every_hardened_setting() -> None:
     assert linux_host.parse_permit_empty_passwords(cfg) is False
     assert linux_host.parse_x11_forwarding_enabled(cfg) is False
     assert linux_host.parse_max_auth_tries(cfg) == 3
+    assert linux_host.parse_weak_kex_offered(cfg) is False
+    assert linux_host.parse_pq_kex_offered(cfg) is True
 
 
 def test_prohibit_password_root_login_is_not_flagged() -> None:
@@ -111,6 +114,46 @@ def test_weak_algorithm_directive_absent_abstains() -> None:
     # A real dump (marker present) that omits the algorithm directive abstains rather than guessing.
     assert linux_host.parse_weak_macs_offered("permitrootlogin no\nmaxauthtries 6\n") is None
     assert linux_host.parse_weak_kex_offered("permitrootlogin no\nmaxauthtries 6\n") is None
+
+
+# ── post-quantum key exchange (server.ssh.no_pq_kex) ────────────────────────────────────────────────
+def test_an_mlkem_hybrid_counts_as_post_quantum_kex() -> None:
+    for mlkem in ("mlkem768x25519-sha256", "mlkem768nistp256-sha256", "mlkem1024nistp384-sha384"):
+        dump = f"kexalgorithms {mlkem},curve25519-sha256\nmaxauthtries 6\n"
+        assert linux_host.parse_pq_kex_offered(dump) is True, mlkem
+
+
+def test_an_sntrup_hybrid_alone_counts_as_post_quantum_kex() -> None:
+    # OpenSSH 9.0 to 9.8 ship sntrup but no ML-KEM; both spellings must count.
+    for sntrup in ("sntrup761x25519-sha512", "sntrup761x25519-sha512@openssh.com"):
+        dump = f"kexalgorithms {sntrup},curve25519-sha256\npermitrootlogin no\n"
+        assert linux_host.parse_pq_kex_offered(dump) is True, sntrup
+
+
+def test_a_classical_only_kex_list_offers_no_post_quantum_kex() -> None:
+    dump = (
+        "kexalgorithms curve25519-sha256,ecdh-sha2-nistp256,diffie-hellman-group14-sha256\n"
+        "maxauthtries 6\n"
+    )
+    assert linux_host.parse_pq_kex_offered(dump) is False
+
+
+def test_post_quantum_kex_abstains_without_a_kexalgorithms_line() -> None:
+    # A real dump (marker present) with no kexalgorithms line abstains; so does text that is no dump.
+    assert linux_host.parse_pq_kex_offered("permitrootlogin no\nmaxauthtries 6\n") is None
+    assert linux_host.parse_pq_kex_offered("bash: sshd: command not found\n") is None
+
+
+def test_no_pq_kex_control_reads_the_sshd_source() -> None:
+    assert linux_host.source_for("server.ssh.no_pq_kex") == linux_host.SOURCE_SSHD
+    planted = {linux_host.SOURCE_SSHD: _sshd_planted()}
+    clean = {linux_host.SOURCE_SSHD: _sshd_clean()}
+    assert linux_host.collect_control_fields(planted, "server.ssh.no_pq_kex") == {
+        "ssh_pq_kex_offered": False
+    }
+    assert linux_host.collect_control_fields(clean, "server.ssh.no_pq_kex") == {
+        "ssh_pq_kex_offered": True
+    }
 
 
 # ── sysctl -a ─────────────────────────────────────────────────────────────────────────────────────

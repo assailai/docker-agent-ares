@@ -138,11 +138,16 @@ _WEAK_MAC_MARKERS = ("sha1", "md5", "-96", "ripemd")
 _WEAK_CIPHER_MARKERS = ("cbc", "arcfour", "3des", "blowfish", "cast128", "rc4")
 _WEAK_KEX_MARKERS = ("sha1", "group1-", "gss-group1")
 
+# Substrings that mark a post-quantum hybrid key exchange: ML-KEM (OpenSSH 9.9+) and Streamlined NTRU
+# Prime (OpenSSH 9.0+). A substring keeps new variants covered without a code change
+# (`mlkem768x25519-sha256`, `mlkem1024nistp384-sha384`, `sntrup761x25519-sha512@openssh.com`, ...).
+_PQ_KEX_MARKERS = ("mlkem", "sntrup")
 
-def _list_has_weak(sshd_effective: str, directive: str, markers: tuple[str, ...]) -> bool | None:
-    """Whether the comma-separated algorithm list for ``directive`` contains any token matching a weak
+
+def _list_offers_any(sshd_effective: str, directive: str, markers: tuple[str, ...]) -> bool | None:
+    """Whether the comma-separated algorithm list for ``directive`` contains any token matching a
     marker, or ``None`` to abstain when the directive is absent. The effective list is what the daemon
-    offers, so a weak entry means the daemon will negotiate it."""
+    offers, so a matching entry means the daemon will negotiate it."""
     value = _directives(sshd_effective).get(directive)
     if value is None:
         return None
@@ -152,19 +157,27 @@ def _list_has_weak(sshd_effective: str, directive: str, markers: tuple[str, ...]
 
 def parse_weak_macs_offered(sshd_effective: str) -> bool | None:
     """Whether the SSH MAC list offers a SHA1/MD5/64-bit MAC a hardened baseline drops, or abstain."""
-    return _list_has_weak(sshd_effective, "macs", _WEAK_MAC_MARKERS)
+    return _list_offers_any(sshd_effective, "macs", _WEAK_MAC_MARKERS)
 
 
 def parse_weak_ciphers_offered(sshd_effective: str) -> bool | None:
     """Whether the SSH cipher list offers a CBC/arcfour/3DES cipher a hardened baseline drops, or
     abstain."""
-    return _list_has_weak(sshd_effective, "ciphers", _WEAK_CIPHER_MARKERS)
+    return _list_offers_any(sshd_effective, "ciphers", _WEAK_CIPHER_MARKERS)
 
 
 def parse_weak_kex_offered(sshd_effective: str) -> bool | None:
     """Whether the SSH key-exchange list offers a SHA1/group1 exchange a hardened baseline drops, or
     abstain."""
-    return _list_has_weak(sshd_effective, "kexalgorithms", _WEAK_KEX_MARKERS)
+    return _list_offers_any(sshd_effective, "kexalgorithms", _WEAK_KEX_MARKERS)
+
+
+def parse_pq_kex_offered(sshd_effective: str) -> bool | None:
+    """Whether the SSH key-exchange list offers at least one post-quantum hybrid exchange, or abstain
+    when the directive is absent. The weakness is the ABSENCE of one, and the control plane's
+    predicates cannot say "contains none of", so the agent makes the call and the control flags
+    ``False``."""
+    return _list_offers_any(sshd_effective, "kexalgorithms", _PQ_KEX_MARKERS)
 
 
 # ── sysctl -a (running kernel network-stack settings) ─────────────────────────────────────────────
@@ -520,6 +533,7 @@ _FIELD_EXTRACTORS = {
         parse_weak_ciphers_offered,
     ),
     ("server.ssh.weak_kex", "ssh_weak_kex_offered"): (SOURCE_SSHD, parse_weak_kex_offered),
+    ("server.ssh.no_pq_kex", "ssh_pq_kex_offered"): (SOURCE_SSHD, parse_pq_kex_offered),
     ("server.sysctl.ip_forwarding", "sysctl_ip_forwarding_enabled"): (
         SOURCE_SYSCTL,
         parse_ip_forwarding_enabled,

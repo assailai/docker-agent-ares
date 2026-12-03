@@ -80,6 +80,7 @@ def test_the_extra_hostkeyagent_line_changes_no_parsed_field() -> None:
         linux_host.parse_weak_macs_offered,
         linux_host.parse_weak_ciphers_offered,
         linux_host.parse_weak_kex_offered,
+        linux_host.parse_pq_kex_offered,
     ):
         assert parse(_AGENT_FALLBACK_DUMP) == parse(without), parse.__name__
     assert linux_host.parse_password_authentication(_AGENT_FALLBACK_DUMP) is True
