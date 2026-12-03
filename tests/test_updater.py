@@ -15,8 +15,10 @@ import pytest
 
 from updater import dockerd, kube, main, tlsconf, verify
 from updater.backend import (
+    AGENT_RELEASE_KEY,
     ROLLBACK_DEADLINE_KEY,
     ROLLBACK_IMAGES_KEY,
+    ROLLBACK_RELEASE_KEY,
     Role,
     SelfInspection,
     UpdatePlan,
@@ -39,6 +41,9 @@ def _clear_verified_cache(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     main._apply_retry_after.clear()
     main._declined_downgrades.clear()
     main._declined_rollbacks.clear()
+    # the agent-release high-water mark is a module global that persists for the life of a process;
+    # each test is a fresh process, so reset it or a stamp read in one test raises the floor in later ones.
+    monkeypatch.setattr(main, "_agent_release_seen", None)
     monkeypatch.setattr(main, "_predecessor_removed", False)
     # Dockerfile.updater writes updater/RELEASE into the image; a checkout has none, and the whole
     # suite quietly depends on that (targets here are older than the repo's own version). Pin it
@@ -83,10 +88,12 @@ def test_a_pinned_manifest_is_read_as_current_not_as_a_double_tag(
     """
     pinned = "docker.io/assailai/ares-agent:3.15.1@sha256:" + "ab" * 32
     asked: list[str] = []
-    monkeypatch.setattr(main.verify, "verify", lambda image, _s: asked.append(image) or None)
+    monkeypatch.setattr(
+        main.verify, "verify", lambda image, _s, **_k: asked.append(image) or None
+    )
 
     resolution = main._resolve(
-        running=pinned, target="3.15.1", repo=repo_of(pinned), cache={}
+        running=pinned, target="3.15.1", repo=repo_of(pinned), role="agent", cache={}
     )
 
     # already on the target: its tag is right there in the reference, so there is nothing to ask
@@ -209,6 +216,69 @@ def test_verify_pins_the_cosign_verified_digest(monkeypatch: pytest.MonkeyPatch)
         UpdaterSettings(require_signature=True, cosign_identity="^id$", cosign_issuer="iss"),
     )
     assert pinned == "assailai/ares-agent@sha256:abc123"
+
+
+def _capture_cosign(monkeypatch: pytest.MonkeyPatch) -> list[list[str]]:
+    payload = '[{"critical": {"image": {"docker-manifest-digest": "sha256:abc123"}}}]'
+    captured: list[list[str]] = []
+
+    def fake_run(cmd, *a, **k):
+        captured.append(cmd)
+        return types.SimpleNamespace(returncode=0, stdout=payload, stderr="")
+
+    monkeypatch.setattr(verify.subprocess, "run", fake_run)
+    return captured
+
+
+def test_verify_requires_the_image_and_release_annotations_from_3_17_0(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # a 3.17.0+ target is verified WITH -a ares.image and -a ares.release, so a repointed tag serving
+    # an older signed digest, or the other image's digest, fails here rather than being pinned.
+    captured = _capture_cosign(monkeypatch)
+    settings = UpdaterSettings(require_signature=True, cosign_identity="^id$", cosign_issuer="iss")
+    verify.verify("assailai/ares-agent:3.18.0", settings, role="agent", release="3.18.0")
+    cmd = captured[0]
+    assert "ares.image=agent" in cmd
+    assert "ares.release=3.18.0" in cmd
+
+
+def test_verify_skips_the_annotations_below_3_17_0(monkeypatch: pytest.MonkeyPatch) -> None:
+    # pre-3.17.0 images predate the annotation scheme, so a deliberate rollback to one (reachable only
+    # with ARES_UPDATE_ALLOW_DOWNGRADE) verifies the bare signature: requiring an annotation it cannot
+    # carry would refuse a genuinely signed image. The signer identity and issuer are still checked.
+    captured = _capture_cosign(monkeypatch)
+    settings = UpdaterSettings(require_signature=True, cosign_identity="^id$", cosign_issuer="iss")
+    verify.verify("assailai/ares-agent:3.14.3", settings, role="agent", release="3.14.3")
+    cmd = captured[0]
+    assert "ares.image=agent" not in cmd
+    assert "ares.release=3.14.3" not in cmd
+    assert "--certificate-identity-regexp" in cmd  # the signature itself is still verified
+
+
+def test_a_failed_release_read_keeps_the_last_floor(monkeypatch: pytest.MonkeyPatch) -> None:
+    # A transient API/engine error reading the stamp must not drop the floor back to the updater's
+    # baked release for that tick, which would reopen the gap _agent_floor closes. The last value
+    # read successfully is kept, and a later lower read never lowers it (monotonic, like the agent's
+    # scope bound).
+    monkeypatch.setattr(main, "settings", _settings())
+
+    class _Flaky:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def agent_release(self, settings: UpdaterSettings) -> str | None:
+            self.calls += 1
+            if self.calls == 1:
+                return "3.18.0"
+            raise RuntimeError("apiserver blip")
+
+    flaky = _Flaky()
+    assert main._read_agent_release(flaky) == "3.18.0"  # read it
+    assert main._read_agent_release(flaky) == "3.18.0"  # read raised; floor kept, not dropped
+
+    lower = types.SimpleNamespace(agent_release=lambda settings: "3.16.0")
+    assert main._read_agent_release(lower) == "3.18.0"  # a lower successful read never lowers it
 
 
 def test_docker_running_image(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -523,7 +593,7 @@ def test_tick_applies_the_verified_digest_then_noops(monkeypatch: pytest.MonkeyP
     monkeypatch.setattr(main, "settings", _settings())  # verify is mocked below, so the gate is moot
     monkeypatch.setattr(main, "_read_target", lambda: "2.5.0")
     pinned = "assailai/ares-agent@sha256:abc123"
-    monkeypatch.setattr(main.verify, "verify", lambda image, settings: pinned)
+    monkeypatch.setattr(main.verify, "verify", lambda image, settings, **_k: pinned)
 
     backend = _FakeBackend(running="assailai/ares-agent:2.4.0")
     main._tick(backend)
@@ -1169,7 +1239,7 @@ def _verify_to_digest(monkeypatch: pytest.MonkeyPatch) -> list[str]:
     """Stand cosign in with one pinning ``repo:tag`` to ``repo@sha256:tag``; return what it saw."""
     seen: list[str] = []
 
-    def fake(image: str, settings: UpdaterSettings) -> str:
+    def fake(image: str, settings: UpdaterSettings, **_kw: object) -> str:
         seen.append(image)
         repo, _, tag = image.rpartition(":")
         return f"{repo}@sha256:{tag}"
@@ -1218,7 +1288,7 @@ def test_tick_holds_the_updater_back_when_the_agent_is_refused(
     # given an agent image cosign refuses
     monkeypatch.setattr(main, "settings", _settings())
     monkeypatch.setattr(main, "_read_target", lambda: "3.14.0")
-    monkeypatch.setattr(main.verify, "verify", lambda image, settings: None)
+    monkeypatch.setattr(main.verify, "verify", lambda image, settings, **_k: None)
     backend = _FakeBackend(running="docker.io/assailai/ares-agent:3.13.2", me=_owner())
 
     # when it ticks, then nothing moves: the updater follows the agent, never leads it
@@ -1288,7 +1358,9 @@ def test_a_failed_updater_move_waits_before_it_is_tried_again(
     monkeypatch.setattr(main, "settings", _settings())
     monkeypatch.setattr(main, "_read_target", lambda: "3.14.0")
     seen: list[str] = []
-    monkeypatch.setattr(main.verify, "verify", lambda image, settings: seen.append(image))
+    monkeypatch.setattr(
+        main.verify, "verify", lambda image, settings, **_k: seen.append(image)
+    )
     clock = types.SimpleNamespace(now=1000.0)
     monkeypatch.setattr(main.time, "monotonic", lambda: clock.now)
     backend = _FakeBackend(running="docker.io/assailai/ares-agent:3.14.0", me=_owner())
@@ -2096,3 +2168,49 @@ def test_the_release_the_updater_stamped_is_the_one_it_reads_back(
     assert backend.agent_release(_settings()) is None
     backend.apply(_settings(), UpdatePlan(agent="assailai/ares-agent@sha256:a", release="2.9.0"))
     assert backend.agent_release(_settings()) == "2.9.0"
+
+
+def test_a_failed_rollout_does_not_stamp_the_release_it_could_not_reach(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The stamp is the floor's record of what is RUNNING. Written on apply (before the rollout came
+    up), a failed move to 2.5.0 left the stamp on 2.5.0, and the floor then refused a 2.4.x fix below
+    it as a downgrade while the agent was actually back on 2.4.0. It must stay on the running release.
+    """
+    deployment = _FakeDeployment(
+        ready_after=10**6,  # the new pod never becomes ready
+        annotations={AGENT_RELEASE_KEY: "2.4.0"},
+    ).install(monkeypatch)
+    backend = K8sBackend()
+
+    moved = backend.apply(
+        _settings(), UpdatePlan(agent="assailai/ares-agent@sha256:broken", release="2.5.0")
+    )
+
+    assert moved is False
+    assert deployment.images["ares-agent"] == "assailai/ares-agent:2.4.0"  # rolled back
+    assert backend.agent_release(_settings()) == "2.4.0"  # still the release that is running
+    assert ROLLBACK_RELEASE_KEY not in deployment.annotations  # the pending release was dropped
+
+
+def test_reconcile_stamps_the_pending_release_once_the_rollout_is_up(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Under Recreate the apply process is usually destroyed before it can stamp, so a later process
+    promotes the pending release once it sees the rollout is up."""
+    deployment = _FakeDeployment(
+        containers=[{"name": "ares-agent", "image": "assailai/ares-agent@sha256:new"}],
+        annotations={
+            ROLLBACK_IMAGES_KEY: json.dumps(
+                [{"name": "ares-agent", "image": "assailai/ares-agent:2.4.0"}]
+            ),
+            ROLLBACK_DEADLINE_KEY: f"{time.time() - 1:.0f}",
+            ROLLBACK_RELEASE_KEY: "2.5.0",
+        },
+    ).install(monkeypatch)
+
+    K8sBackend().reconcile(_settings())
+
+    assert deployment.annotations.get(AGENT_RELEASE_KEY) == "2.5.0"
+    assert ROLLBACK_IMAGES_KEY not in deployment.annotations
+    assert ROLLBACK_RELEASE_KEY not in deployment.annotations

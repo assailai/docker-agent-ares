@@ -39,6 +39,11 @@ class UpdatePlan(BaseModel):
 AGENT_RELEASE_KEY = "ares.assailai.com/agent-release"
 ROLLBACK_IMAGES_KEY = "ares.assailai.com/rollback-images"
 ROLLBACK_DEADLINE_KEY = "ares.assailai.com/rollback-deadline"
+#: The release an in-flight Kubernetes rollout is MOVING TO, recorded with the restore point and
+#: promoted to AGENT_RELEASE_KEY only once the rollout is proven up. Stamping on apply (before the
+#: rollout came up) left the floor on a release that never ran after a failed rollout, which then
+#: refused a genuine fix release below it as a downgrade.
+ROLLBACK_RELEASE_KEY = "ares.assailai.com/rollback-release"
 
 
 class Backend(Protocol):
