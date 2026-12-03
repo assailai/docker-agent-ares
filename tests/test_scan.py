@@ -411,7 +411,6 @@ def test_ports_keeps_the_order_a_reader_of_the_task_sees_and_drops_repeats() -> 
         ([0], "0 is not a port"),
         ([65536], "65536 is not a port"),
         ([-1], "negative is not a port"),
-        ([], "an empty list sweeps nothing, so it is a mistake and not a scan"),
     ],
 )
 def test_a_task_that_asks_for_something_that_is_not_a_port_is_refused(
@@ -419,6 +418,13 @@ def test_a_task_that_asks_for_something_that_is_not_a_port_is_refused(
 ) -> None:
     with pytest.raises(scan.TaskConfigError):
         scan.validate_ports(ports)
+
+
+def test_an_empty_port_list_means_the_defaults_like_none_does() -> None:
+    # scan_cidr already treats [] as the defaults, and ares-v2 forwards scan_config["ports"]
+    # unvalidated, so an empty list reaching validate_ports selects the defaults rather than
+    # failing every scan (one behaviour across both, not two that drift).
+    assert scan.validate_ports([]) == list(scan.DEFAULT_PORTS)
 
 
 def test_a_port_list_longer_than_the_port_space_is_refused() -> None:
@@ -435,10 +441,18 @@ def test_the_whole_port_space_is_still_allowed() -> None:
     assert len(scan.validate_ports(list(range(1, 65536)))) == 65535
 
 
-@pytest.mark.parametrize("seconds", [0, -1, "60", True])
-def test_a_budget_that_is_not_a_positive_number_is_refused(seconds: object) -> None:
+@pytest.mark.parametrize("seconds", [0, -1, "60", True, float("nan"), float("inf")])
+def test_a_budget_that_is_not_a_positive_finite_number_is_refused(seconds: object) -> None:
+    # NaN and Infinity matter on their own: json.loads parses both, and neither is <= 0, so without
+    # the finiteness check a task could set an infinite deadline.
     with pytest.raises(scan.TaskConfigError):
         scan.validate_budget(seconds)
+
+
+def test_a_budget_larger_than_a_day_is_refused() -> None:
+    with pytest.raises(scan.TaskConfigError):
+        scan.validate_budget(scan.MAX_BUDGET_SECONDS + 1)
+    assert scan.validate_budget(scan.MAX_BUDGET_SECONDS) == scan.MAX_BUDGET_SECONDS
 
 
 def test_no_budget_stays_no_budget() -> None:
@@ -451,9 +465,9 @@ def test_a_connect_timeout_is_clamped_rather_than_refused() -> None:
 
     An hour-long connect timeout would hold the whole concurrency budget on dead hosts.
     """
-    assert scan.validate_connect_timeout(3600) == scan.MAX_CONNECT_TIMEOUT
-    assert scan.validate_connect_timeout(0.0) == 0.05
-    assert scan.validate_connect_timeout(1.5) == 1.5
+    assert scan.clamp_connect_timeout(3600) == scan.MAX_CONNECT_TIMEOUT
+    assert scan.clamp_connect_timeout(0.0) == scan.MIN_CONNECT_TIMEOUT
+    assert scan.clamp_connect_timeout(1.5) == 1.5
 
 
 @pytest.mark.asyncio
@@ -483,6 +497,39 @@ async def test_a_sweep_holds_only_its_concurrency_in_flight(
     assert [h["port"] for h in hits] == [80]
 
 
+@pytest.mark.asyncio
+async def test_phase_two_sweeps_every_live_host_through_one_chunk_pool(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The sweep pool is per task, not per host: a chunk's live hosts drain ONE shared worklist.
+
+    Before this, ``run_chunk`` started one ``_sweep`` (its own pool) per live host, so a /24 of
+    answering hosts held live_hosts x concurrency worker coroutines at once. This checks the
+    restructured pool still sweeps each live host's full list and attributes the hit to the right
+    host; the dialling stays bounded by the shared semaphore throughout.
+    """
+    peak = 0
+    live = 0
+
+    async def _connect(ip: str, port: int, timeout: float) -> str:
+        nonlocal peak, live
+        live += 1
+        peak = max(peak, live)
+        await asyncio.sleep(0)
+        live -= 1
+        if port == 445:
+            return "closed"  # a RST still proves the host is up (phase 1 liveness)
+        if ip == "10.0.0.3" and port == 1001:
+            return "open"
+        return "down"
+
+    monkeypatch.setattr(scan, "_connect", _connect)
+    hits = await scan_cidr("10.0.0.0/29", _SWEEP_ONLY, concurrency=4)
+
+    assert peak <= 4
+    assert [(h["ip"], h["port"]) for h in hits] == [("10.0.0.3", 1001)]
+
+
 # --- a range-wide responder is one finding, not a million ---------------------------------------
 
 
@@ -499,7 +546,9 @@ async def test_a_host_that_accepts_everything_is_reported_once_not_per_port(
     hits = await scan_cidr("10.0.0.1/32", _SWEEP_ONLY)
 
     assert len(hits) == 1
-    assert hits[0]["port"] == 0
+    # port None, not 0: ares-v2 ingests port 0 as a SERVICE on port 0 named "unknown", but there is
+    # no service here; None is recorded as a host with no service.
+    assert hits[0]["port"] is None
     assert "wholesale" in hits[0]["evidence"]
     assert str(len(_SWEEP_ONLY)) in hits[0]["evidence"]
 
