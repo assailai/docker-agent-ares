@@ -462,6 +462,10 @@ def _pick_ports(
 # has to answer, so an unbounded ``wait_closed`` let a host that handshakes and then goes silent
 # hold the probe for about 30s whatever its own timeout said, and stretch the whole batch with it.
 _CLOSE_TIMEOUT = 1.0
+# Extra room the per-host ceiling leaves for each additional port probe, on top of the slowest
+# single source. The probes run concurrently, so this is slack for scheduling overhead, not a cost
+# that adds up per port.
+_PER_PROBE_ALLOWANCE = 0.1
 
 
 async def _close(writer: asyncio.StreamWriter) -> None:
@@ -515,7 +519,12 @@ class IdentityProbe:
         slowest = max(
             self.dns_timeout, self.tls_timeout, self.http_timeout, self.netbios_timeout, 0.0
         )
-        return slowest + _CLOSE_TIMEOUT + self.host_ceiling_slack + 0.1 * max(probes, 0)
+        return (
+            slowest
+            + _CLOSE_TIMEOUT
+            + self.host_ceiling_slack
+            + _PER_PROBE_ALLOWANCE * max(probes, 0)
+        )
 
     async def run(self, ip: str, services: dict[int, str]) -> HostEvidence:
         """Collect every enabled source for one host, concurrently.
@@ -557,37 +566,53 @@ class IdentityProbe:
             else []
         )
 
-        ptr_task = reverse_dns(ip, timeout=self.dns_timeout) if self.reverse_dns else _none()
+        ptr_task = asyncio.ensure_future(
+            reverse_dns(ip, timeout=self.dns_timeout) if self.reverse_dns else _none()
+        )
         # NBSTAT is asked unconditionally when enabled rather than gated on 137 being open: 137 is
         # UDP and the port sweep is TCP-only, so it never appears in ``open_ports``.
-        nb_task = netbios_name(ip, timeout=self.netbios_timeout) if self.netbios else _none()
+        nb_task = asyncio.ensure_future(
+            netbios_name(ip, timeout=self.netbios_timeout) if self.netbios else _none()
+        )
+        tls_tasks = [
+            asyncio.ensure_future(tls_certificate(ip, p, timeout=self.tls_timeout))
+            for p in tls_ports
+        ]
+        http_tasks = [
+            asyncio.ensure_future(http_probe(ip, p, timeout=self.http_timeout)) for p in http_ports
+        ]
         # A ceiling on the whole host, not only on each source: the naming allowance is checked
-        # between batches, so one stalling host is what stretches a batch past it.
-        try:
-            results = await asyncio.wait_for(
-                asyncio.gather(
-                    ptr_task,
-                    nb_task,
-                    *(tls_certificate(ip, p, timeout=self.tls_timeout) for p in tls_ports),
-                    *(http_probe(ip, p, timeout=self.http_timeout) for p in http_ports),
-                    return_exceptions=True,
-                ),
-                timeout=self.host_allowance(len(tls_ports) + len(http_ports)),
+        # between batches, so one stalling host is what stretches a batch past it. asyncio.wait, not
+        # wait_for over a gather, so a source that already answered inside the ceiling is kept rather
+        # than cancelled along with the one that stalled (a fast PTR is not lost to a slow TLS read).
+        done, pending = await asyncio.wait(
+            [ptr_task, nb_task, *tls_tasks, *http_tasks],
+            timeout=self.host_allowance(len(tls_ports) + len(http_ports)),
+        )
+        for task in pending:
+            task.cancel()
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)  # let the cancellations settle
+            logger.debug(
+                "naming %s outlasted its per-host ceiling; reporting the sources that finished", ip
             )
-        except (asyncio.TimeoutError, TimeoutError):
-            logger.debug("naming %s outlasted its per-host ceiling; reporting what it gave", ip)
-            return evidence
 
-        evidence.ptr_name = _ok(results[0])
-        evidence.netbios_name = _ok(results[1])
+        def _settled(task: "asyncio.Future[object]") -> object:
+            # the source's value, or None if it was still running at the ceiling or raised
+            if task not in done or task.cancelled() or task.exception() is not None:
+                return None
+            return task.result()
+
+        evidence.ptr_name = _ok(_settled(ptr_task))
+        evidence.netbios_name = _ok(_settled(nb_task))
 
         by_port: dict[int, ServiceEvidence] = {}
-        for port, der in zip(tls_ports, results[2 : 2 + len(tls_ports)]):
-            value = _ok(der)
+        for port, task in zip(tls_ports, tls_tasks):
+            value = _ok(_settled(task))
             if value:
                 by_port.setdefault(port, ServiceEvidence(port=port)).tls_cert_der = value
-        for probe in results[2 + len(tls_ports) :]:
-            value = _ok(probe)
+        for task in http_tasks:
+            value = _ok(_settled(task))
             if isinstance(value, ServiceEvidence):
                 existing = by_port.get(value.port)
                 if existing is None:
