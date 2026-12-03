@@ -262,7 +262,7 @@ The agent is configured entirely through environment variables (all prefixed `AR
 |----------|---------|-------------|
 | `ARES_TOKEN` | *(required)* | One-time registration token from the dashboard. The agent exits with a clear message if it is missing. |
 | `ARES_URL` | `https://ares.assailai.com` | Base URL of the Ares control plane. Override when self-hosting. |
-| `ARES_NETWORKS` | *(auto-detected)* | Comma-separated CIDRs to scan, e.g. `10.0.0.0/24,192.168.1.0/24`. Overrides auto-detection and switches network discovery off entirely: an explicit list is a decision, so nothing widens it — including a scan task, which the agent refuses if its target is not inside this list. You can also edit the networks in the dashboard after enrollment. |
+| `ARES_NETWORKS` | *(auto-detected)* | Comma-separated CIDRs to scan, e.g. `10.0.0.0/24,192.168.1.0/24`. Overrides auto-detection and switches network discovery off entirely: an explicit list is a decision, so nothing widens it — including a scan task, which the agent refuses if its target is not inside this list. It is also a ceiling on the data-plane tunnel: the agent will not dial a *private* address outside this list even if ares pushes it, so the pin keeps the agent off other internal segments. Approved public hosts (an interactive-login endpoint such as Okta or Entra, a CDN) stay reachable, since the pin is about internal segments, not the public internet. You can also edit the networks in the dashboard after enrollment. |
 | `ARES_SCAN_SCOPE` | `reachable` | How broadly to scan when `ARES_NETWORKS` is unset. See [Network discovery](#network-discovery). `reachable` (default), `supernet16`, `attached`, `rfc1918`, `host-all`. |
 | `ARES_REACH_PROBE` | `true` | Whether `reachable` runs its active probe of private space, as opposed to reading the machine's routing and neighbour tables only. |
 | `ARES_REACH_BUDGET_SECONDS` | `600` | Wall clock the probe may spend. When it runs out the agent advertises what it found and logs the truncation. |
@@ -605,8 +605,10 @@ Notes:
 - **Updates only go forward.** The version handoff is the untrusted half of the chain: it comes
   from the control plane, and the agent container is what writes it. A signature proves the
   artifact, not that the version is the current one, so without this an old but genuinely signed
-  release would reintroduce every vulnerability fixed since. The updater refuses a target older
-  than its own release, and refuses one that is no release at all (`latest`, a `sha-...` build, a
+  release would reintroduce every vulnerability fixed since. The updater refuses a target below its
+  rollback floor, which is the higher of its own baked release and the release the agent is recorded
+  as being on, so turning self-update off no longer freezes the floor while the agent moves past it.
+  It also refuses a target that is no release at all (`latest`, a `sha-...` build, a
   branch tag; CI signs those too). For a deliberate rollback, set
   `ARES_UPDATE_ALLOW_DOWNGRADE=true` on the updater, or reinstall at the version you want
   (`ARES_VERSION=3.14.3 bash scripts/bootstrap.sh`). It never lets the updater move *itself* back:
