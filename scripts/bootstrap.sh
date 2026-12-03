@@ -315,6 +315,16 @@ cosign_ca_args() {
     fi
 }
 
+# The first release whose images carry the cosign annotations (ares.image / ares.release). Anything
+# older was signed before this scheme, so it has only the bare signature to check. In step with
+# updater/verify.py's _ANNOTATED_SINCE and the sign step in .github/workflows/docker-build.yml.
+ANNOTATED_SINCE="3.17.0"
+
+# true when $1 is a lower x.y.z release than $2 (semantic-version order via sort -V).
+version_lt() {
+    [ "$1" != "$2" ] && [ "$(printf '%s\n%s\n' "$1" "$2" | sort -V | head -n1)" = "$1" ]
+}
+
 # Pull an image, check the publisher signed the exact bytes we got, and print the digest reference
 # to run instead of the tag. Returns non-zero when anything about that fails.
 #
@@ -367,10 +377,18 @@ verify_image() {
     fi
     cosign_args+=("$COSIGN_IMAGE" verify "$digest"
         --certificate-identity-regexp "$COSIGN_IDENTITY"
-        --certificate-oidc-issuer "$COSIGN_ISSUER"
-        -a "ares.image=$role")
-    if [ -n "$wanted" ]; then
-        cosign_args+=(-a "ares.release=$wanted")
+        --certificate-oidc-issuer "$COSIGN_ISSUER")
+    # A pre-3.17.0 release predates the annotation scheme, so a deliberate rollback to one (the
+    # documented `ARES_VERSION=3.14.3 bash scripts/bootstrap.sh`) has only the bare signature to
+    # verify: requiring an annotation it cannot carry would refuse a genuinely signed image. 3.17.0
+    # and later, and every non-release build, carry ares.image; releases also carry ares.release.
+    if [ -n "$wanted" ] && version_lt "$wanted" "$ANNOTATED_SINCE"; then
+        :  # pre-annotation release: verify the signature alone
+    else
+        cosign_args+=(-a "ares.image=$role")
+        if [ -n "$wanted" ]; then
+            cosign_args+=(-a "ares.release=$wanted")
+        fi
     fi
     if ! "$RUNTIME" "${cosign_args[@]}" >/dev/null 2>&1; then
         return 1

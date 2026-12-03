@@ -51,6 +51,7 @@ set -u
 COSIGN_IMAGE="ghcr.io/sigstore/cosign/cosign:v2"
 COSIGN_IDENTITY="^identity$"
 COSIGN_ISSUER="https://token.actions.githubusercontent.com"
+ANNOTATED_SINCE="3.17.0"
 error() {{ printf 'error: %s\\n' "$*" >&2; }}
 host_ca_dir() {{ printf ''; }}
 cosign_ca_args() {{ :; }}
@@ -64,6 +65,7 @@ runtime() {{
     esac
 }}
 RUNTIME=runtime
+{_function("version_lt", script)}
 {_function("repo_of", script)}
 {_function("verify_image", script)}
 verify_image "$1" >/dev/null
@@ -85,17 +87,31 @@ _SCRIPTS = pytest.mark.parametrize("script", [BOOTSTRAP, VERIFY], ids=lambda p: 
 
 @_SCRIPTS
 def test_a_release_reference_demands_both_annotations(script: Path) -> None:
-    code, args = _cosign_args(script, "docker.io/assailai/ares-agent:3.16.0")
+    code, args = _cosign_args(script, "docker.io/assailai/ares-agent:3.18.0")
     assert code == 0
     assert "ares.image=agent" in args
-    assert "ares.release=3.16.0" in args
+    assert "ares.release=3.18.0" in args
+
+
+@_SCRIPTS
+def test_a_pre_3_17_0_release_is_verified_without_the_annotations(script: Path) -> None:
+    """Pre-3.17.0 images predate the annotation scheme, so a deliberate rollback to one (the
+    documented `ARES_VERSION=3.14.3 bash scripts/bootstrap.sh`) verifies the bare signature:
+    requiring an annotation it cannot carry would refuse a genuinely signed image. cosign is still
+    invoked with the signer identity and issuer."""
+    code, args = _cosign_args(script, "docker.io/assailai/ares-agent:3.14.3")
+    assert code == 0
+    assert "verify" in args
+    assert "--certificate-identity-regexp" in args
+    assert not any(arg.startswith("ares.image=") for arg in args)
+    assert not any(arg.startswith("ares.release=") for arg in args)
 
 
 @_SCRIPTS
 def test_the_updater_is_asked_for_its_own_role(script: Path) -> None:
     """Without this the two images are interchangeable, and the updater is the one holding the
     Docker socket or the Deployment-patching ServiceAccount."""
-    code, args = _cosign_args(script, "docker.io/assailai/ares-updater:3.16.0")
+    code, args = _cosign_args(script, "docker.io/assailai/ares-updater:3.18.0")
     assert code == 0
     assert "ares.image=updater" in args
     assert "ares.image=agent" not in args
@@ -106,9 +122,9 @@ def test_a_reference_carrying_both_a_tag_and_a_digest_still_names_its_release(
     script: Path,
 ) -> None:
     """The form verify-images.sh writes into a manifest, and the one kubelet pulls."""
-    code, args = _cosign_args(script, f"docker.io/assailai/ares-agent:3.16.0@{_DIGEST}")
+    code, args = _cosign_args(script, f"docker.io/assailai/ares-agent:3.18.0@{_DIGEST}")
     assert code == 0
-    assert "ares.release=3.16.0" in args
+    assert "ares.release=3.18.0" in args
 
 
 @_SCRIPTS

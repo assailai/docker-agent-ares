@@ -12,10 +12,11 @@
 # the v* ruleset refuses deletion.
 name: Release Tag Guard
 
+# No `paths:` filter on purpose. This is meant to be a REQUIRED check, and GitHub leaves a required
+# check that a path filter skipped pending forever, which would block every PR that does not touch
+# agent/__version__.py. So it runs on every PR and exits early when that file did not change.
 on:
   pull_request:
-    paths:
-      - 'agent/__version__.py'
 
 concurrency:
   group: release-tag-guard-${{ github.ref }}
@@ -38,6 +39,12 @@ jobs:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: |
           set -euo pipefail
+          # Runs on every PR (so it can be a required check), so return early when the version file
+          # did not change in this PR rather than parsing and comparing it for nothing.
+          if git diff --quiet "${BASE_SHA}" -- agent/__version__.py; then
+            echo "agent/__version__.py is unchanged in this PR; nothing to check."
+            exit 0
+          fi
           version="$(sed -n 's/^__version__ = "\(.*\)"/\1/p' agent/__version__.py)"
           if [ -z "$version" ]; then
             echo "::error::Could not parse __version__ from agent/__version__.py"

@@ -137,10 +137,22 @@ def test_a_version_the_guard_cannot_read_fails_rather_than_passing(rehearse) -> 
     assert "Could not parse" in result.output
 
 
-def test_the_guard_runs_on_the_version_file_as_a_pull_request_check() -> None:
-    """A check that does not run on the pull request cannot stop the merge, which is the point."""
+def test_a_pull_request_that_does_not_touch_the_version_file_exits_early(rehearse) -> None:
+    """With no paths filter the guard runs on every PR, so it must cost nothing when the version
+    file is untouched: it returns before parsing it or reaching the network."""
+    result = rehearse(base="3.16.0", bump="3.16.0")  # writes identical bytes: no diff
+    assert result.refused is False
+    assert "unchanged in this PR" in result.output
+
+
+def test_the_guard_runs_on_every_pull_request_with_no_paths_filter() -> None:
+    """A required check that a `paths:` filter skipped would sit pending forever and block every PR
+    that does not touch the version file. So the guard runs on every PR with no paths filter and
+    exits early when the file is unchanged, which is a check that can stop the merge."""
     document = yaml.safe_load(GUARD.read_text())
     triggers = document[True] if True in document else document["on"]
     assert "pull_request" in triggers
-    assert "agent/__version__.py" in triggers["pull_request"]["paths"]
+    pull_request = triggers["pull_request"]
+    assert pull_request is None or "paths" not in pull_request
+    assert "git diff --quiet" in _guard_step()  # the early exit that replaces the paths filter
     assert document["permissions"] == {"contents": "read"}
