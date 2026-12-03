@@ -22,6 +22,7 @@ from __future__ import annotations
 import asyncio
 import ipaddress
 import logging
+import math
 import time
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
@@ -62,6 +63,31 @@ CHUNK_PREFIX = 24
 MAX_HOSTS = 262_144  # a /14
 # fast per-connect timeout for the phase-1 liveness sweep (dead hosts cost only this).
 DEFAULT_DISCOVERY_TIMEOUT = 0.5
+# the most ports one task may ask for. Checked on the raw list, BEFORE de-duplication, so a
+# pathologically long list is refused before it is walked rather than after it is materialised.
+# There are only 65535 real ports, so this refuses nothing a real scan wants.
+MAX_PORTS = 65535
+# the longest per-connect timeout a scan may use: an hour-long one would hold the whole
+# concurrency budget on dead hosts for an hour.
+MAX_CONNECT_TIMEOUT = 60.0
+# the shortest per-connect timeout a scan may use. Below this a healthy host on a normal LAN can
+# read as down because its RST/SYN-ACK has not arrived yet. A floor, not a target.
+MIN_CONNECT_TIMEOUT = 0.05
+# the longest overall budget a task may ask for. A day is far more than any real internal scan
+# needs (a /14, the host cap, finishes in minutes), so anything beyond it is a bad value, not a
+# long scan; NaN and Infinity (which json.loads parses) are bad values too.
+MAX_BUDGET_SECONDS = 86_400.0
+# the most hits one task reports. The sweep's ceiling is hosts x ports, which the scanned network
+# decides rather than this box, so without a cap one range-wide responder is tens of millions of
+# dicts here and a second copy of them in the completion body. Truncation is logged, never silent.
+MAX_HITS = 50_000
+# a host accepting this share of the swept ports is answering wholesale, not running that many
+# services, so it is reported as one result with the count. agent/reachability.py has had the
+# same check for the same reason; the task scanner did not.
+WHOLESALE_PORT_RATIO = 0.5
+# ...but only once enough ports were swept for the ratio to mean anything. Two of four open is an
+# ordinary host.
+WHOLESALE_MIN_PORTS = 16
 
 _COMMON_SERVICES = {
     21: "ftp", 22: "ssh", 23: "telnet", 25: "smtp", 53: "dns", 80: "http", 88: "kerberos",
@@ -125,8 +151,96 @@ def naming_allowance(budget_seconds: float | None) -> float | None:
     return budget_seconds * IDENTITY_BUDGET_SHARE if budget_seconds is not None else None
 
 
+class TaskConfigError(ValueError):
+    """A scan task's tool_config asks for something this agent will not do."""
+
+
+def validate_ports(ports: object) -> list[int]:
+    """The ports a task may sweep, or raise :class:`TaskConfigError` saying why it may not.
+
+    ``tool_config.ports`` used to be forwarded verbatim, with no ceiling on how many there were,
+    and the sweep built one Task per port per live host before any of them ran. De-duplicated with
+    the order kept, because the order is what a reader of the task sees.
+    """
+    if ports is None:
+        return list(DEFAULT_PORTS)
+    if not isinstance(ports, (list, tuple)):
+        raise TaskConfigError(f"ports must be a list, got {type(ports).__name__}")
+    if len(ports) > MAX_PORTS:
+        raise TaskConfigError(
+            f"ports lists {len(ports)} entries; at most {MAX_PORTS} (there are only 65535 ports)"
+        )
+    seen: dict[int, None] = {}
+    for value in ports:
+        # bool is an int subclass, and True would silently become port 1.
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise TaskConfigError(f"ports must be whole numbers, got {value!r}")
+        if not 1 <= value <= 65535:
+            raise TaskConfigError(f"port {value} is outside 1-65535")
+        seen[value] = None
+    # An empty list means the defaults, exactly as ``None`` does and exactly as ``scan_cidr``
+    # already treats ``[]``. ares-v2 forwards ``scan_config["ports"]`` unvalidated, so an empty
+    # list reaching here must select the defaults, not fail the task.
+    if not seen:
+        return list(DEFAULT_PORTS)
+    return list(seen)
+
+
+def validate_budget(seconds: object) -> float | None:
+    """A task's ``timeout_seconds`` as a finite, positive, bounded number, or None when it sent none.
+
+    Finiteness is checked first on purpose: ``json.loads`` parses ``NaN`` and ``Infinity``, and both
+    slip past a plain ``<= 0`` test (neither is ``<= 0``), so a task could otherwise set an infinite
+    deadline.
+    """
+    if seconds is None:
+        return None
+    if isinstance(seconds, bool) or not isinstance(seconds, (int, float)):
+        raise TaskConfigError(f"timeout_seconds must be a number, got {seconds!r}")
+    value = float(seconds)
+    if not math.isfinite(value):
+        raise TaskConfigError(f"timeout_seconds must be a finite number, got {seconds}")
+    if value <= 0:
+        raise TaskConfigError(f"timeout_seconds must be positive, got {seconds}")
+    if value > MAX_BUDGET_SECONDS:
+        raise TaskConfigError(
+            f"timeout_seconds is {value:.0f}; at most {MAX_BUDGET_SECONDS:.0f} (one day)"
+        )
+    return value
+
+
+def clamp_connect_timeout(seconds: float) -> float:
+    """The per-connect timeout pulled into the range a scan can actually finish inside.
+
+    A clamp, not a validator: the connect timeout is an internal default (or a caller's knob), never
+    attacker-chosen task input, so an out-of-range value is pulled into range rather than refused.
+    The task-controlled number is the budget, which :func:`validate_budget` does refuse.
+    """
+    return min(max(seconds, MIN_CONNECT_TIMEOUT), MAX_CONNECT_TIMEOUT)
+
+
 def _service_for(port: int) -> str:
     return _COMMON_SERVICES.get(port, "unknown")
+
+
+def _wholesale_hit(ip: str, accepted: int, swept: int) -> dict:
+    """One result standing for a host that accepted (nearly) every port it was asked about.
+
+    ``port`` is ``None``, not 0. ares-v2 records a hit with no port as a host and no service
+    (``DiscoveredKind.ASSET``), which is what this is; port 0 is ingested as a SERVICE on port 0
+    named "unknown" that then shows up in the inventory and is picked up by anything targeting
+    services. There is no service here to target, so None is the honest value.
+    """
+    return {
+        "ip": ip,
+        "port": None,
+        "service": "unknown",
+        "protocol": "tcp",
+        "evidence": (
+            f"{ip} accepted {accepted} of {swept} probed ports, so it answers connections "
+            "wholesale rather than running that many services; not expanded per port"
+        ),
+    }
 
 
 def _hit(ip: str, port: int) -> dict:
@@ -231,6 +345,8 @@ class _Scan:
     on_progress: ProgressCallback | None
     on_hosts: HostsCallback | None
     semaphore: asyncio.Semaphore
+    # the same number the semaphore was built with, so the worker pool can size itself to it.
+    concurrency: int = 1
     on_identity: IdentityCallback | None = None
     identity: IdentityProbe | None = None
     identity_semaphore: asyncio.Semaphore | None = None
@@ -243,6 +359,13 @@ class _Scan:
     live_ports: dict[str, dict[int, str]] = field(default_factory=dict)
     done: int = 0
     last_pct: int = -1
+    # hits kept so far, across every chunk. Counted rather than measured off the list, which the
+    # driver accumulates separately.
+    hits_kept: int = 0
+    hits_dropped: int = 0
+    # hosts that accepted implausibly many ports, and how many each accepted.
+    wholesale: dict[str, int] = field(default_factory=dict)
+    max_hits: int = MAX_HITS
 
     @property
     def _sweep_ceiling(self) -> int:
@@ -256,6 +379,23 @@ class _Scan:
     async def _bounded(self, ip: str, port: int, timeout: float) -> str:
         async with self.semaphore:
             return await _connect(ip, port, timeout)
+
+    def _keep(self, hits: list[dict]) -> list[dict]:
+        """``hits`` up to the per-task ceiling, counting whatever had to be dropped."""
+        room = self.max_hits - self.hits_kept
+        if room <= 0:
+            self.hits_dropped += len(hits)
+            return []
+        if len(hits) <= room:
+            self.hits_kept += len(hits)
+            return hits
+        self.hits_kept += room
+        self.hits_dropped += len(hits) - room
+        logger.warning(
+            "Scan hit the %d-result ceiling for this task; further hits are counted, not kept.",
+            self.max_hits,
+        )
+        return hits[:room]
 
     async def _advance(self) -> None:
         ceiling = self._sweep_ceiling
@@ -282,17 +422,77 @@ class _Scan:
         if not alive:
             self.done += 1
             await self._advance()
-        return ip, alive, open_hits
+        return ip, alive, self._keep(open_hits)
 
-    async def _sweep(self, ip: str) -> list[dict]:
+    def _is_wholesale(self, accepted: int) -> bool:
+        """Whether a host accepting this many of the swept ports is answering wholesale.
+
+        Expanding such a host into one hit per port is how one device on a scanned range becomes
+        the whole task's memory.
+        """
+        return (
+            len(self.sweep_ports) >= WHOLESALE_MIN_PORTS
+            and accepted >= len(self.sweep_ports) * WHOLESALE_PORT_RATIO
+        )
+
+    async def _sweep_live(self, live: list[str]) -> list[dict]:
+        """Phase 2 across a chunk's live hosts, with ONE pool of ``concurrency`` workers draining a
+        shared ``(host, port)`` worklist.
+
+        A pool PER HOST (one ``_sweep`` per live host, each with its own ``concurrency`` workers)
+        meant the coroutine count was ``live_hosts x min(ports, concurrency)``: on a /24 where every
+        host answers, with the default concurrency, around 254 x 2048, which the shared semaphore
+        throttled but did not stop from existing, so it could still OOM a small container. One pool
+        over the whole chunk makes the coroutine count the concurrency, full stop. The worklist is
+        walked by index (``live[i // nports]``, ``sweep_ports[i % nports]``) rather than materialised,
+        so it costs nothing even for a full port list over a /24.
+        """
+        if not self.sweep_ports:
+            self.done += len(live)
+            await self._advance()
+            return []
+        nports = len(self.sweep_ports)
+        total = len(live) * nports
+        accepted: dict[str, list[int]] = {ip: [] for ip in live}
+        remaining: dict[str, int] = {ip: nports for ip in live}
+        nxt = 0
+
+        async def worker() -> None:
+            nonlocal nxt
+            while True:
+                index = nxt
+                nxt += 1  # single-threaded event loop: no await between the read and the bump
+                if index >= total:
+                    return
+                ip = live[index // nports]
+                port = self.sweep_ports[index % nports]
+                if await self._bounded(ip, port, self.timeout) == "open":
+                    accepted[ip].append(port)
+                remaining[ip] -= 1
+                if remaining[ip] == 0:
+                    # the host's whole port list is probed; count it done, as the per-host sweep did.
+                    self.done += 1
+                    await self._advance()
+
+        workers = min(total, max(1, self.concurrency))
+        await asyncio.gather(*(worker() for _ in range(workers)))
+
         hits: list[dict] = []
-        if self.sweep_ports:
-            states = await asyncio.gather(
-                *(self._bounded(ip, p, self.timeout) for p in self.sweep_ports)
-            )
-            hits = [_hit(ip, p) for p, state in zip(self.sweep_ports, states) if state == "open"]
-        self.done += 1
-        await self._advance()
+        for ip in live:
+            ports = sorted(accepted[ip])
+            if self._is_wholesale(len(ports)):
+                # one hit standing for the lot, recorded so naming can skip this host.
+                self.wholesale[ip] = len(ports)
+                logger.warning(
+                    "%s accepted %d of %d swept ports; reporting it as one result rather than "
+                    "one per port, and not naming it.",
+                    ip,
+                    len(ports),
+                    nports,
+                )
+                hits.extend(self._keep([_wholesale_hit(ip, len(ports), nports)]))
+            else:
+                hits.extend(self._keep([_hit(ip, p) for p in ports]))
         return hits
 
     async def _identify(self, ip: str, open_ports: set[int]) -> dict | None:
@@ -316,10 +516,9 @@ class _Scan:
         hits = [hit for _, _, open_hits in results for hit in open_hits]
         live = [ip for ip, alive, _ in results if alive]
         if live:
-            swept = await asyncio.gather(*(self._sweep(ip) for ip in live))
-            hits.extend(hit for host_hits in swept for hit in host_hits)
+            hits.extend(await self._sweep_live(live))
         if hits and self.on_hosts is not None:
-            await self.on_hosts(sorted(hits, key=lambda d: (d["ip"], d["port"])))
+            await self.on_hosts(sorted(hits, key=lambda d: (d["ip"], d["port"] or 0)))
         if self.identity is not None:
             # remember what to come back to. Naming deliberately does NOT run here: doing it per
             # chunk serialises it behind the next chunk's sweep, so its cost scales with the number
@@ -330,7 +529,10 @@ class _Scan:
             # service for ares to attach a name to, so probing it would spend a PTR and a NetBIOS
             # query on evidence that gets discarded on ingest.
             for hit in hits:
-                self.live_ports.setdefault(hit["ip"], {})[hit["port"]] = hit["service"]
+                # a wholesale responder is left out: it answered every port, so naming it spends
+                # a PTR, a handshake and a NetBIOS query on nothing (its one hit has port None).
+                if hit["port"] and hit["ip"] not in self.wholesale:
+                    self.live_ports.setdefault(hit["ip"], {})[hit["port"]] = hit["service"]
         return hits
 
     async def identify_all(self) -> None:
@@ -407,7 +609,11 @@ async def scan_cidr(
     the number of live hosts rather than the number of chunks; it is bounded separately from the
     sweep in both concurrency and time, so naming can degrade without the scan degrading with it.
     """
-    port_list = list(ports) if ports else list(DEFAULT_PORTS)
+    # validated here as well as in the caller, so a direct call cannot skip the ceiling. None and
+    # an empty list both mean the defaults (validate_ports handles both), so there is one rule for
+    # "no ports given" rather than two that could drift.
+    port_list = validate_ports(list(ports) if ports is not None else None)
+    timeout = clamp_connect_timeout(timeout)
     disc_list = list(discovery_ports)
     disc_set = set(disc_list)
     chunks, total_hosts = _plan_chunks(cidr, chunk_prefix=chunk_prefix, max_hosts=max_hosts)
@@ -426,6 +632,7 @@ async def scan_cidr(
         on_progress=on_progress,
         on_hosts=on_hosts,
         semaphore=asyncio.Semaphore(max(1, concurrency)),
+        concurrency=max(1, concurrency),
         on_identity=on_identity,
         identity=identity,
         identity_semaphore=(
@@ -434,6 +641,7 @@ async def scan_cidr(
             else None
         ),
         identity_allowance=naming_allowance(budget_seconds) if identity is not None else None,
+        max_hits=MAX_HITS,
     )
 
     discovered: list[dict] = []
@@ -452,5 +660,14 @@ async def scan_cidr(
     # the sweep is done and every port hit has been reported; now go back and name what is live.
     await scan.identify_all()
     await scan.finish()
-    discovered.sort(key=lambda d: (d["ip"], d["port"]))
+    if scan.hits_dropped:
+        logger.warning(
+            "Scan of %s found more than %d results; reporting the first %d and dropping %d. "
+            "Narrow the range or the port list to see the rest.",
+            cidr,
+            scan.max_hits,
+            scan.hits_kept,
+            scan.hits_dropped,
+        )
+    discovered.sort(key=lambda d: (d["ip"], d["port"] or 0))
     return discovered

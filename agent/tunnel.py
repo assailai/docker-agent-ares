@@ -62,6 +62,12 @@ _DATA = 4
 _CLOSE = 5
 _HEADER = struct.Struct(">BQ")
 _RELAY_CHUNK = 65536
+# The largest incoming WebSocket message this agent will assemble. ``max_size=None`` turned the
+# library's 1 MiB cap off, and every message is assembled into one bytes object before this
+# module's framing runs, so the remote peer chose the allocation. 4 MiB is about 64x the real
+# maximum frame (a 9-byte header plus a _RELAY_CHUNK payload); anything over it closes the
+# connection instead of being buffered, and the supervisor reconnects.
+_MAX_WS_MESSAGE = 4 * 1024 * 1024
 # How long ONE address may take to connect. A silently black-holed address consumes all of it
 # (the kernel never hears a refusal), so this is also the cost of trying a dead first record.
 _DIAL_TIMEOUT = 10.0
@@ -382,11 +388,16 @@ class TunnelClient:
         llm_hosts: set[tuple[str, int]] | None = None,
         ssl_context: ssl.SSLContext | None,
         pins: HostPins | None = None,
+        networks_are_ceiling: bool = False,
     ) -> None:
         self._url = url
         self._token = token
         self._ssl_context = ssl_context
         self._allowed = [ipaddress.ip_network(n, strict=False) for n in allowed_networks]
+        # Whether ``allowed_networks`` came from ARES_NETWORKS. When it did it is a ceiling, the
+        # same one scan tasks are held to, and nothing ares pushes reaches past it. Without this
+        # the tunnel was the one way round an operator's pin.
+        self._networks_are_ceiling = networks_are_ceiling
         self._allowed_hosts = allowed_hosts
         # Shared with the manager and mutated in place, exactly like ``allowed_hosts``: an address
         # added in the dashboard reaches a live tunnel on the next beat, without a reconnect.
@@ -419,6 +430,59 @@ class TunnelClient:
         address and nothing adjacent to it: no suffix, no wildcard, no "and anything under it".
         """
         return normalize_host(host) in self._scoped_hosts
+
+    def _outside_operator_ceiling(self, addresses: list[str]) -> list[str]:
+        """The addresses ARES_NETWORKS forbids, or an empty list when it does not forbid any.
+
+        Always empty when no ARES_NETWORKS was set: the networks are then the agent's own
+        detection, which moves on its own and was never a decision.
+
+        The ceiling is a statement about which INTERNAL segments this agent may reach, not a block
+        on the public internet. An approval route may legitimately admit a globally routable host
+        that is nowhere near the pinned networks, an interactive-login endpoint (Okta, Entra, a CDN)
+        being the case the exact-name rule was written for (ARES-2308). So a globally routable
+        address is never "outside the ceiling": only non-public addresses the pin does not cover are
+        refused, which is exactly "keep the agent off other internal segments".
+        """
+        if not self._networks_are_ceiling:
+            return []
+        return [
+            value
+            for value in addresses
+            if not globally_routable(value) and not self._in_allowed_networks(value)
+        ]
+
+    def _unevidenced(self, addresses: list[str]) -> list[str]:
+        """Addresses this agent needs its own evidence for and does not have any.
+
+        ULA and CGNAT, where the cloud providers park the metadata endpoints
+        :mod:`agent.dial_guard` may not know about yet. See ``needs_local_evidence``.
+        """
+        return [
+            value
+            for value in addresses
+            if dial_guard.needs_local_evidence(value) and not self._in_allowed_networks(value)
+        ]
+
+    def _locally_refused(self, host: str, addresses: list[str]) -> None:
+        """Raise :class:`Refused` when this agent's own configuration forbids these addresses.
+
+        Runs on every approval route, before any of them can admit an address: both rules are
+        statements by this box, and nothing ares pushes outranks either.
+        """
+        if outside := self._outside_operator_ceiling(addresses):
+            raise Refused(
+                f"{host} resolves to {summarize_addresses(outside)}, outside the networks this "
+                f"agent is pinned to ({', '.join(str(net) for net in self._allowed)}); "
+                "ARES_NETWORKS is a ceiling, so nothing pushed from ares reaches past it"
+            )
+        if unevidenced := self._unevidenced(addresses):
+            raise Refused(
+                f"{host} resolves to {summarize_addresses(unevidenced)}, which is unique-local or "
+                "carrier-grade NAT space this agent has no evidence it can reach; that space "
+                "holds the cloud metadata endpoints, so being named in a pushed scope or by a "
+                "running assessment is not on its own enough to dial it"
+            )
 
     def _loopback_permitted(self, host: str) -> bool:
         """Whether ``host`` may be dialled although the dial guard calls it loopback.
@@ -534,7 +598,9 @@ class TunnelClient:
                 raise Refused(
                     f"{host} is outside this agent's registered networks and is not in its scope"
                 )
-            return [str(dial_guard.canonical_address(host))]
+            canonical = str(dial_guard.canonical_address(host))
+            self._locally_refused(host, [canonical])
+            return [canonical]
         vetted = dial_guard.vet(host, await self._resolve(host, port))
         addresses = self._authorize_resolved(host, list(vetted.addresses))
         if vetted.dropped:
@@ -550,6 +616,8 @@ class TunnelClient:
         """
         if all(self._in_allowed_networks(value) for value in addresses):
             return addresses
+        # Everything below widens past the registered networks, so the local limits come first.
+        self._locally_refused(host, addresses)
         approval = host_approval(host, self._allowed_hosts)
         # a destination somebody named on purpose: an operator's standing scope entry, or the exact
         # target of this run. either may legitimately be an internal host on a private address.
@@ -590,7 +658,7 @@ class TunnelClient:
             self._url,
             additional_headers={"Authorization": f"Bearer {self._token}"},
             ssl=ssl_context,
-            max_size=None,
+            max_size=_MAX_WS_MESSAGE,
         ) as ws:
             self._ws = ws
             logger.info("tunnel connected")
@@ -764,10 +832,13 @@ class TunnelManager:
         ssl_context: ssl.SSLContext | None,
         pins: HostPins | None = None,
         idle_seconds: float = _TUNNEL_IDLE_GRACE_S,
+        networks_are_ceiling: bool = False,
     ) -> None:
         self._url = url
         self._token = token
         self._allowed_networks = allowed_networks
+        # Passed to every client this manager builds: see TunnelClient.
+        self._networks_are_ceiling = networks_are_ceiling
         self._idle_seconds = idle_seconds
         self._stop_task: asyncio.Task[None] | None = None
         self._llm_hosts: set[tuple[str, int]] = set()
@@ -788,6 +859,18 @@ class TunnelManager:
         cadence measured in hours, and the alternative (re-parsing every CIDR on every dial) buys
         nothing an operator would notice.
         """
+        if self._networks_are_ceiling:
+            # _redetect_loop does not run when ARES_NETWORKS is set; refusing here as well means
+            # no later caller can quietly widen the ceiling. Nothing SHOULD call this while pinned,
+            # so a call that would actually change the list is a bug upstream, not a quiet no-op.
+            if networks != self._allowed_networks:
+                logger.warning(
+                    "ignoring an attempt to change the tunnel's pinned networks from %s to %s; "
+                    "ARES_NETWORKS is a ceiling and nothing widens it",
+                    ", ".join(self._allowed_networks) or "none",
+                    ", ".join(networks) or "none",
+                )
+            return
         if networks == self._allowed_networks:
             return
         logger.info("tunnel allowed networks: %s", ", ".join(networks) or "none")
@@ -875,6 +958,7 @@ class TunnelManager:
                     self._token,
                     self._allowed_networks,
                     self._allowed_hosts,
+                    networks_are_ceiling=self._networks_are_ceiling,
                     scoped_hosts=self._scoped_hosts,
                     llm_hosts=self._llm_hosts,
                     ssl_context=self._ssl_context,

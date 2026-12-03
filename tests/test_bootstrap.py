@@ -757,8 +757,8 @@ def test_the_verifier_leaves_a_manifest_alone_when_an_image_does_not_verify() ->
     # would leave a half-pinned manifest behind when the second image fails to verify - and a
     # half-pinned manifest still applies, which is the worst of both.
     assert 'tmp="$(mktemp "${file}.XXXXXX")"' in body
-    assert body.index('cat "$file" > "$tmp"') < body.index('verified="$(verify_image "$ref")"')
-    assert body.index('verified="$(verify_image "$ref")"') < body.index('cat "$tmp" > "$file"')
+    assert body.index('cat "$file" > "$tmp"') < body.index('verified="$(verify_image "$asked")"')
+    assert body.index('verified="$(verify_image "$asked")"') < body.index('cat "$tmp" > "$file"')
 
 
 def test_compose_cannot_start_an_image_that_was_never_verified() -> None:

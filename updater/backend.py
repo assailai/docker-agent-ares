@@ -28,6 +28,22 @@ class UpdatePlan(BaseModel):
 
     agent: str | None = None
     updater: str | None = None
+    # The x.y.z release those images are. Carried on the plan rather than re-derived from the
+    # image reference, because the reference applied is a digest and a digest names no version.
+    release: str | None = None
+
+
+#: Annotation and label keys the updater stamps where the agent cannot write them: the agent has
+#: no engine socket and no Kubernetes credentials, so these are out of reach of the container
+#: whose compromise the signature gate exists to survive.
+AGENT_RELEASE_KEY = "ares.assailai.com/agent-release"
+ROLLBACK_IMAGES_KEY = "ares.assailai.com/rollback-images"
+ROLLBACK_DEADLINE_KEY = "ares.assailai.com/rollback-deadline"
+#: The release an in-flight Kubernetes rollout is MOVING TO, recorded with the restore point and
+#: promoted to AGENT_RELEASE_KEY only once the rollout is proven up. Stamping on apply (before the
+#: rollout came up) left the floor on a release that never ran after a failed rollout, which then
+#: refused a genuine fix release below it as a downgrade.
+ROLLBACK_RELEASE_KEY = "ares.assailai.com/rollback-release"
 
 
 class Backend(Protocol):
@@ -37,6 +53,23 @@ class Backend(Protocol):
 
     def running_image(self, settings: UpdaterSettings) -> str | None:
         """The image ref the agent is currently running, or None if it is not deployed yet."""
+        ...
+
+    def agent_release(self, settings: UpdaterSettings) -> str | None:
+        """The release the agent is on, as recorded by whoever last moved it, or None.
+
+        A container label (Docker) or a Deployment annotation (Kubernetes), so the downgrade floor
+        can track the agent rather than this updater's own baked release.
+        """
+        ...
+
+    def reconcile(self, settings: UpdaterSettings) -> None:
+        """Finish or undo a move a previous updater process started and could not see through.
+
+        The Kubernetes updater is a sidecar in the Deployment it patches, under Recreate, so its
+        own PATCH destroys it before it can wait on the rollout. A no-op on Docker, where the
+        process survives its own change.
+        """
         ...
 
     def inspect_self(self, settings: UpdaterSettings) -> SelfInspection:

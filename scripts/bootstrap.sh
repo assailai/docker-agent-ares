@@ -32,11 +32,11 @@ set -euo pipefail
 # Fully qualified (docker.io/...): RHEL's Podman enforces short-name resolution, so a bare
 # assailai/ares-agent stops at an interactive "which registry?" prompt, and with no terminal to
 # answer it (Ansible, cloud-init, ssh with a command) the install simply fails. ARES-1725.
-IMAGE="${ARES_IMAGE:-docker.io/assailai/ares-agent:${ARES_VERSION:-3.16.0}}"
+IMAGE="${ARES_IMAGE:-docker.io/assailai/ares-agent:${ARES_VERSION:-3.17.0}}"
 # The companion updater keeps the agent on the release the dashboard marks current; it is the only
 # component that touches the Docker socket (the agent stays unprivileged). Set ARES_DISABLE_AUTOUPDATE
 # to opt out (change-control-sensitive hosts). Override the image with ARES_UPDATER_IMAGE=<full ref>.
-UPDATER_IMAGE="${ARES_UPDATER_IMAGE:-docker.io/assailai/ares-updater:${ARES_VERSION:-3.16.0}}"
+UPDATER_IMAGE="${ARES_UPDATER_IMAGE:-docker.io/assailai/ares-updater:${ARES_VERSION:-3.17.0}}"
 # cosign, to check both images before either one runs. By DIGEST, and from Sigstore rather than
 # from our own updater image: a substituted ares-updater must not be the thing that vouches for
 # itself. v3.1.4, the version Dockerfile.updater builds from source; the same digest is served from
@@ -315,6 +315,16 @@ cosign_ca_args() {
     fi
 }
 
+# The first release whose images carry the cosign annotations (ares.image / ares.release). Anything
+# older was signed before this scheme, so it has only the bare signature to check. In step with
+# updater/verify.py's _ANNOTATED_SINCE and the sign step in .github/workflows/docker-build.yml.
+ANNOTATED_SINCE="3.17.0"
+
+# true when $1 is a lower x.y.z release than $2 (semantic-version order via sort -V).
+version_lt() {
+    [ "$1" != "$2" ] && [ "$(printf '%s\n%s\n' "$1" "$2" | sort -V | head -n1)" = "$1" ]
+}
+
 # Pull an image, check the publisher signed the exact bytes we got, and print the digest reference
 # to run instead of the tag. Returns non-zero when anything about that fails.
 #
@@ -324,8 +334,23 @@ cosign_ca_args() {
 # substituted updater then decides every later verification. It cannot forge a cosign signature,
 # so this is the check it could not pass.
 verify_image() {
-    local ref="$1" repo digest ca_dir
+    local ref="$1" repo digest ca_dir role wanted
     repo="$(repo_of "$ref")"
+    # Which image and which release this reference is meant to be, taken from the reference
+    # itself. cosign then has to find a signature carrying both, so a genuine signature over the
+    # wrong bytes (an older digest, or the other image's) no longer satisfies the check.
+    case "$repo" in
+        */ares-agent)   role="agent" ;;
+        */ares-updater) role="updater" ;;
+        *) error "$ref is not an Ares image"; return 1 ;;
+    esac
+    # the requested release, when the reference names one. A digest-only reference names none,
+    # and a branch or sha tag is not a release; the role annotation is still required in both.
+    wanted="${ref%%@*}"; wanted="${wanted##*:}"
+    case "$wanted" in
+        [0-9]*.[0-9]*.[0-9]*) ;;
+        *) wanted="" ;;
+    esac
     if ! "$RUNTIME" pull "$ref" >/dev/null 2>&1; then
         error "Could not pull $ref"
         return 1
@@ -353,6 +378,18 @@ verify_image() {
     cosign_args+=("$COSIGN_IMAGE" verify "$digest"
         --certificate-identity-regexp "$COSIGN_IDENTITY"
         --certificate-oidc-issuer "$COSIGN_ISSUER")
+    # A pre-3.17.0 release predates the annotation scheme, so a deliberate rollback to one (the
+    # documented `ARES_VERSION=3.14.3 bash scripts/bootstrap.sh`) has only the bare signature to
+    # verify: requiring an annotation it cannot carry would refuse a genuinely signed image. 3.17.0
+    # and later, and every non-release build, carry ares.image; releases also carry ares.release.
+    if [ -n "$wanted" ] && version_lt "$wanted" "$ANNOTATED_SINCE"; then
+        :  # pre-annotation release: verify the signature alone
+    else
+        cosign_args+=(-a "ares.image=$role")
+        if [ -n "$wanted" ]; then
+            cosign_args+=(-a "ares.release=$wanted")
+        fi
+    fi
     if ! "$RUNTIME" "${cosign_args[@]}" >/dev/null 2>&1; then
         return 1
     fi

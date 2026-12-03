@@ -122,3 +122,52 @@ def test_the_e2e_exercises_the_topology_we_ship() -> None:
     # strategy sits on the Deployment, not the pod spec: Recreate is what makes a failed rollout
     # destroy the working agent first, so the e2e has to run it too (ARES-2327).
     assert _deployment(_shipped())["spec"]["strategy"] == _deployment(_e2e())["spec"]["strategy"]
+
+
+# --- the shipped manifest cannot start an unverified image --------------------------------------
+#
+# The compose path already cannot start without `scripts/verify-images.sh`: its services name
+# no image of their own, so compose stops until .env holds verified digests. The Kubernetes path
+# had the step documented and nothing enforcing it, so `kubectl apply` of the file as shipped
+# started whatever the Docker Hub tag pointed at.
+
+_PLACEHOLDER = "@sha256:" + "0" * 64
+
+
+def test_the_shipped_manifest_names_no_image_by_bare_tag() -> None:
+    for name, container in _containers(_shipped()).items():
+        image = container["image"]
+        assert "@sha256:" in image, (
+            f"{name} is named by tag alone ({image}), so `kubectl apply` of this file starts "
+            "whatever that tag points at today. Ship a digest, or the placeholder that cannot "
+            "resolve until scripts/verify-images.sh has written a verified one."
+        )
+
+
+def test_the_shipped_digests_are_the_placeholder_rather_than_a_stale_real_one() -> None:
+    # A real digest committed here would go stale at the next release and be pulled anyway. The
+    # placeholder fails the pull instead, which is the direction that is safe to get wrong.
+    for name, container in _containers(_shipped()).items():
+        assert container["image"].endswith(_PLACEHOLDER), (
+            f"{name} carries a digest that is not the placeholder. If that is deliberate, the "
+            "release process has to keep it in step with agent/__version__.py."
+        )
+
+
+def test_the_verifier_treats_the_placeholder_as_unpinned() -> None:
+    # pin_manifest verifies a reference AS WRITTEN, so without this it would ask the registry for
+    # the all-zero digest, fail to pull it, and refuse to pin the manifest it ships with.
+    body = (_REPO / "scripts" / "verify-images.sh").read_text()
+    assert "PLACEHOLDER_DIGEST=" in body
+    assert 'if [ "${ref##*@}" = "$PLACEHOLDER_DIGEST" ]; then' in body
+
+
+@pytest.mark.parametrize("name", list(_MANIFESTS), ids=lambda n: n.split("/")[-1])
+def test_both_containers_run_on_a_read_only_root_filesystem(name: str) -> None:
+    # The image keeps /app root-owned; this takes the rest of the layer with it, so a foothold in
+    # either container has nowhere on the execution path to write.
+    for container, spec in _containers(_MANIFESTS[name]()).items():
+        security = spec.get("securityContext") or {}
+        assert security.get("readOnlyRootFilesystem") is True, (
+            f"{container} in {name} can write its own root filesystem"
+        )

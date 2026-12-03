@@ -97,14 +97,13 @@ spec:
         fsGroup: 10001
       containers:
         - name: ares-agent          # the patched container; ARES_UPDATE_CONTAINER matches this
-          # A tag rather than a digest, because kubectl has no variable substitution and a
-          # release's digest does not exist until that release has been built. So run
-          # `bash scripts/verify-images.sh <this file>` before applying it: that cosign-verifies
-          # both images and rewrites these two lines to repo:tag@sha256:..., which is what the
-          # kubelet then pulls. Be clear about what that is and is not - unlike the compose path,
-          # nothing here *enforces* it. kubectl will apply the bare tag quite happily. It is a
-          # step in the documented install, not a gate (ARES-2351).
-          image: docker.io/assailai/ares-agent:3.16.0   # pinned; the updater rolls this forward
+          # The all-zero digest is a placeholder, and deliberately unpullable: the agent cannot
+          # start until `bash scripts/verify-images.sh <this file>` has replaced it with a digest
+          # cosign verified. It used to be the bare tag with the verification merely documented,
+          # so `kubectl apply` of the file as shipped started whatever Docker Hub's tag pointed
+          # at. A real digest cannot be committed: kubectl has no substitution, and a release's
+          # digest does not exist until that release is built.
+          image: docker.io/assailai/ares-agent:3.17.0@sha256:0000000000000000000000000000000000000000000000000000000000000000   # verify-images.sh writes the real digest
           envFrom:
             - secretRef:
                 name: ares-agent
@@ -113,9 +112,18 @@ spec:
           # startup toward the runtime's hard limit (containerd defaults are high); no capability
           # or privilege is required. To scan very large ranges (e.g. ARES_SCAN_SCOPE=rfc1918),
           # raise the runtime's default nofile hard limit on the node.
+          # The image already keeps /app root-owned; this takes the rest of the layer with it.
+          # /data is the PVC and /tmp the emptyDir below.
+          securityContext:
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
           volumeMounts:
             - name: data
               mountPath: /data
+            - name: tmp
+              mountPath: /tmp
             # On a cluster behind a TLS-inspecting proxy, put the inspection root CA in a
             # ConfigMap and mount it here; the agent loads every PEM it finds and trusts them
             # alongside the public roots. There is no host CA directory to mount on a node, so
@@ -143,10 +151,17 @@ spec:
         - name: ares-updater         # companion; keeps ares-agent, then itself, on the marked version
           # Pin this one with the agent above, and mind the order of operations: this is the
           # container that gets the ServiceAccount able to patch this Deployment.
-          image: docker.io/assailai/ares-updater:3.16.0
+          # Placeholder digest, exactly as on the agent container above, and this is the one it
+          # matters most for: it is the container with the Deployment-patching ServiceAccount.
+          image: docker.io/assailai/ares-updater:3.17.0@sha256:0000000000000000000000000000000000000000000000000000000000000000
           env:
             - name: ARES_UPDATE_CONTAINER
               value: "ares-agent"
+            # cosign caches the Sigstore TUF root under $HOME, which the read-only root filesystem
+            # below leaves unwritable. Point it at the emptyDir so a verify is never refused for
+            # want of a cache.
+            - name: HOME
+              value: "/tmp"
             # Fail-closed: verify the image's cosign signature before applying (CI signs published
             # images keyless via OIDC). The expected signer identity + issuer are baked into the
             # updater image; override ARES_UPDATE_COSIGN_IDENTITY / ARES_UPDATE_COSIGN_ISSUER only
@@ -158,7 +173,15 @@ spec:
             # the version handoff is not. Uncomment for a deliberate, operator-driven rollback.
             # - name: ARES_UPDATE_ALLOW_DOWNGRADE
             #   value: "true"
+          # cosign writes nothing outside /tmp, so the updater takes the same treatment.
+          securityContext:
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
           volumeMounts:
+            - name: tmp
+              mountPath: /tmp
             - name: data
               mountPath: /data        # reads the agent's update-target.json only
               readOnly: true          # never writes the agent's identity in /data
@@ -177,6 +200,10 @@ spec:
         - name: data
           persistentVolumeClaim:
             claimName: ares-agent-data
+        # Scratch space, because readOnlyRootFilesystem leaves none. One emptyDir into both
+        # containers keeps the manifest readable, and neither reads what the other writes.
+        - name: tmp
+          emptyDir: {}
         # The ServiceAccount token, projected into the updater container only (automount is off
         # above), so the target-facing agent never holds a token that can patch the Deployment.
         # kube-root-ca.crt is the ConfigMap Kubernetes publishes in every namespace.

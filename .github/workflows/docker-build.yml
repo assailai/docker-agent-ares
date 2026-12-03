@@ -18,6 +18,14 @@ on:
         required: false
         default: true
         type: boolean
+      release_version:
+        description: >-
+          The x.y.z release these images are, signed in as the `ares.release` annotation. Set by
+          auto-tag.yml only; a branch, PR or sha build leaves it empty, so its signature carries
+          no release and an installer can refuse a digest that is not the release it asked for.
+        required: false
+        default: ""
+        type: string
 
 jobs:
   build-and-push:
@@ -140,8 +148,24 @@ jobs:
       # keyless (OIDC) signing so the companion updater can cosign-verify the target before it
       # applies an update. Sign the manifest by digest, which covers every tag pointing at it.
       # Skipped when not pushing (PRs).
+      #
+      # The annotations tie a digest to which release and which image it is. Without them the
+      # signature says only "this repo signed these bytes", which every historical build also
+      # satisfies, so a repointed Docker Hub tag could hand the verifier an older signed digest,
+      # or the other image's, and it would pin and start it. `ares.release` is absent on branch,
+      # PR and sha builds on purpose, so a release tag repointed at one of those fails too.
       - name: Sign the image
         if: inputs.push
         env:
           DIGEST: ${{ steps.build.outputs.digest }}
-        run: cosign sign --recursive --yes "${{ matrix.image }}@${DIGEST}"
+          IMAGE: ${{ matrix.image }}
+          RELEASE: ${{ inputs.release_version }}
+        run: |
+          set -euo pipefail
+          # agent | updater, from assailai/ares-<role>.
+          role="${IMAGE##*/ares-}"
+          args=(sign --recursive --yes -a "ares.image=${role}")
+          if [ -n "$RELEASE" ]; then
+            args+=(-a "ares.release=${RELEASE}")
+          fi
+          cosign "${args[@]}" "${IMAGE}@${DIGEST}"

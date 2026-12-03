@@ -87,6 +87,11 @@ _RELEASE = re.compile(r"^v?(\d+)\.(\d+)\.(\d+)$")
 _declined_downgrades: set[str] = set()  # the updater's own move
 # the agent's. Separate, because either guard may be off while the other is on.
 _declined_rollbacks: set[str] = set()
+# The highest agent release this updater has read from the stamp. Monotonic, like the agent's scope
+# bound: a successful read raises it, a failed read leaves it. This is what keeps a transient API or
+# engine error from dropping the floor back to the updater's own baked release for a tick. Read
+# through _read_agent_release and passed into the floor functions, never reached as a global by them.
+_agent_release_seen: str | None = None
 
 
 class _Resolution(BaseModel):
@@ -94,13 +99,21 @@ class _Resolution(BaseModel):
     pinned: str | None = None  # the verified digest to move to; None when refused (fail-closed)
 
 
-def _resolve(*, running: str, target: str, repo: str, cache: dict[str, str]) -> _Resolution:
-    """Whether ``running`` is already on ``target``, and if not, the verified image to move to."""
+def _resolve(
+    *, running: str, target: str, repo: str, role: str, cache: dict[str, str]
+) -> _Resolution:
+    """Whether ``running`` is already on ``target``, and if not, the verified image to move to.
+
+    ``role`` (``agent`` / ``updater``) is the cosign ``ares.image`` annotation the signature must
+    carry, so a repointed tag serving the other image's digest fails verification (see verify.verify).
+    """
     if tag_of(running) == target or cache.get(target) == running:
         return _Resolution(current=True)  # on the target's own tag (initial deploy) or its digest
     image = f"{repo}:{target}"
     logger.info("update requested: target %s (%s)", target, image)
-    pinned = verify.verify(image, settings)  # the verified digest ref, or None (fail-closed)
+    # the verified digest ref, or None (fail-closed). release=target binds the signature to the
+    # version this tag claims to be.
+    pinned = verify.verify(image, settings, role=role, release=target)
     if pinned is None:
         return _Resolution(current=False)
     cache[target] = pinned
@@ -126,6 +139,28 @@ def _own_release() -> str | None:
         return None  # not an image build: a checkout, or the tests
 
 
+def _read_agent_release(backend: Backend) -> str | None:
+    """The agent's recorded release, remembered across ticks so the floor never drops on a failed read.
+
+    A temporary API or engine error used to null the observation for that tick, which pulled the
+    floor back to this updater's own baked release and reopened the gap :func:`_agent_floor` closes.
+    So a read that fails keeps the last value that was read successfully, and a successful read only
+    ever raises it (monotonic by release, like the agent's scope bound). The one place the stamp is
+    read, so ``_tick`` and ``_report_floor`` share this try/except instead of each keeping their own.
+    """
+    global _agent_release_seen
+    try:
+        stamped = backend.agent_release(settings)
+    except Exception as exc:  # noqa: BLE001 - a failed read must never drop the floor
+        logger.debug("could not read the agent's recorded release: %s", exc)
+        return _agent_release_seen
+    new_key = _release_key(stamped or "")
+    seen_key = _release_key(_agent_release_seen or "")
+    if new_key is not None and (seen_key is None or new_key > seen_key):
+        _agent_release_seen = stamped
+    return _agent_release_seen
+
+
 def _floor() -> tuple[int, int, int] | None:
     """The release the agent is not taken below, or None when the guard is off entirely.
 
@@ -133,8 +168,30 @@ def _floor() -> tuple[int, int, int] | None:
     ``scripts/e2e_updater.sh`` drive the loop with ``3.19`` and ``99.99.99-nope``. It is also None
     for an image whose RELEASE is not a plain ``x.y.z`` - ``Dockerfile.updater`` refuses to build
     one, and ``main`` says so at startup if one ever reaches a host anyway.
+
+    Applies to the UPDATER's own moves. The agent's floor is :func:`_agent_floor`, which is this
+    or higher.
     """
     return _release_key(_own_release() or "")
+
+
+def _agent_floor(observed: str | None) -> tuple[int, int, int] | None:
+    """The release the agent is not taken below: the highest this install is known to have reached.
+
+    This used to be :func:`_floor` alone, the updater's own baked release, which stops advancing
+    whenever self-update is off or the updater cannot identify its own container. The agent keeps
+    moving forward meanwhile, so an updater on 3.15.0 beside an agent on 3.18.0 would still accept
+    3.16.0 from a rogue control plane and reinstate everything fixed in between.
+
+    So the floor is also what the agent is observed to be on (``observed``), read from a record the
+    agent cannot write via :func:`_read_agent_release`, which keeps its last value across a failed
+    read so one transient error cannot drop the floor.
+
+    Still fails open rather than closed - an install with no stamp yet and no baked release has no
+    floor - because a floor that can wedge an install is worse than one that narrows an attack.
+    """
+    floors = [key for key in (_floor(), _release_key(observed or "")) if key is not None]
+    return max(floors) if floors else None
 
 
 def _is_backwards(target: str) -> bool:
@@ -148,7 +205,7 @@ def _is_backwards(target: str) -> bool:
     return wanted is None or wanted < own
 
 
-def _rollback_reason(target: str) -> tuple[str, bool] | None:
+def _rollback_reason(target: str, *, observed: str | None) -> tuple[str, bool] | None:
     """Why the agent must not be moved to ``target``, and whether an operator may override it.
 
     ``(reason, overridable)``, or None when the target is fine. Two refusals, and only one of
@@ -160,19 +217,22 @@ def _rollback_reason(target: str) -> tuple[str, bool] | None:
       because that is the shape the floor can be walked around with (see :data:`_RELEASE`).
     * **below the floor** - a genuine older release. This is the one an operator may legitimately
       want, so ``ARES_UPDATE_ALLOW_DOWNGRADE`` admits it.
+
+    ``observed`` is the agent's recorded release, passed in from :func:`_read_agent_release` so this
+    reaches no module state of its own.
     """
-    floor = _floor()
+    floor = _agent_floor(observed)
     if floor is None:
         return None  # the guard is off: see _floor
     wanted = _release_key(target)
     if wanted is None:
         return (f"{target} is not a release version", False)
     if wanted < floor:
-        return (f"{target} is older than {_own_release()}", True)
+        return (f"{target} is older than {'.'.join(str(part) for part in floor)}", True)
     return None
 
 
-def _agent_may_move(target: str) -> bool:
+def _agent_may_move(target: str, *, observed: str | None) -> bool:
     """Whether the agent may be moved to ``target`` at all, before any image is verified.
 
     The signature gate proves an image was built and signed by this repo's workflow. It does not
@@ -182,22 +242,20 @@ def _agent_may_move(target: str) -> bool:
     release reintroduces every vulnerability fixed since, and naming a signed non-release build
     (``latest``, ``sha-<...>``, a branch tag - CI signs those too) picks from a far larger pool.
 
-    The floor is this updater's own baked release. It is set at image build from the single version
-    source, out of reach of the environment (an ENV would be inherited by a successor from the
-    older updater that started it) and out of reach of /data, which is what the attacker controls.
-    Because the updater follows the agent onto every release, it tracks the fleet forward by
-    construction and can never exceed the highest release this install reached - which is what
-    makes it safe as a floor: it never blocks a forward move.
+    The floor is the higher of two releases: this updater's own baked release, and the release the
+    agent is recorded as being on (``observed``, from :func:`_read_agent_release`). The baked one is
+    set at image build from the single version source, out of reach of the environment and of /data;
+    the agent's recorded one is read from a container label or Deployment annotation the agent cannot
+    write. Taking the higher is what closed the old gap, where self-update being off (or an updater
+    that cannot identify its own container) froze the floor at the updater's install release while
+    the agent moved past it, so a rogue control plane could reinstate anything fixed in between.
 
     It fails open rather than closed, which weakens the guard but can never freeze an install:
-    a checkout has no baked release and the guard is off entirely, and with self-update off (or
-    from a container the updater cannot prove is its own) the floor stays at the release the
-    updater was installed as while the agent moves on without it. That second gap *widens* with
-    every release the agent takes, so ``main`` warns about it once at startup rather than leaving
-    it to this docstring. Closing it needs the agent's own release recorded where the agent cannot
-    write it - a container label, a Deployment annotation - which is ARES-2337.
+    a checkout has no baked release and no stamp, so the guard is off entirely. ``main`` still
+    reports the floor and its two sources once at startup, so an operator can see which one is in
+    force.
     """
-    refusal = _rollback_reason(target)
+    refusal = _rollback_reason(target, observed=observed)
     if refusal is None:
         return True
     reason, overridable = refusal
@@ -234,7 +292,13 @@ def _self_target(me: SelfInspection, target: str) -> str | None:
         return None
     # derived from this updater's own image, as the agent's is from the agent's: it can only move to
     # a new tag of the image it already runs.
-    mine = _resolve(running=me.image, target=target, repo=repo_of(me.image), cache=_verified_self)
+    mine = _resolve(
+        running=me.image,
+        target=target,
+        repo=repo_of(me.image),
+        role="updater",
+        cache=_verified_self,
+    )
     if not mine.current and mine.pinned is None:
         _self_retry_after[target] = time.monotonic() + _SELF_RETRY_SECONDS
     return mine.pinned
@@ -257,16 +321,26 @@ def _settle_role(backend: Backend, me: SelfInspection) -> None:
 
 
 def _tick(backend: Backend) -> None:
+    # Before the target is even read: a restore point left by a previous process is owed whether
+    # or not an update is queued now, and on the shipped Kubernetes topology the process that
+    # recorded it was destroyed by its own patch (see K8sBackend.reconcile).
+    try:
+        backend.reconcile(settings)
+    except Exception as exc:  # noqa: BLE001 - a failed reconcile must not stop the update loop
+        logger.warning("could not reconcile the last update (%s); will try again", exc)
     target = _read_target()
     if not target:
         return
+    # read once per tick, so the floor below tracks the agent rather than this updater's own baked
+    # release (see _agent_floor), and kept across a failed read so one transient error cannot drop it.
+    observed = _read_agent_release(backend)
     me = backend.inspect_self(settings)
     if me.role is Role.STANDBY:
         return  # another container holds this updater's name: a handoff to this one is in flight
     _settle_role(backend, me)
     # before running_image and before _resolve: a refused target must still cost nothing, and a
     # cosign subprocess every poll_seconds for a target that stands forever is not nothing.
-    if not _agent_may_move(target):
+    if not _agent_may_move(target, observed=observed):
         return
     running = backend.running_image(settings)
     if running is None:
@@ -280,11 +354,12 @@ def _tick(backend: Backend) -> None:
         running=running,
         target=target,
         repo=settings.image_repo or repo_of(running),
+        role="agent",
         cache=_verified,
     )
     if not agent.current and agent.pinned is None:
         return  # the agent's update was refused; the updater waits for the agent
-    plan = UpdatePlan(agent=agent.pinned, updater=_self_target(me, target))
+    plan = UpdatePlan(agent=agent.pinned, updater=_self_target(me, target), release=target)
     if not (plan.agent or plan.updater):
         return
     try:
@@ -307,34 +382,39 @@ def _tick(backend: Backend) -> None:
         )
 
 
-def _report_floor() -> None:
-    """Say once, at startup, what the agent's rollback floor is and why it may not advance.
+def _report_floor(backend: Backend) -> None:
+    """Say once, at startup, what the agent's rollback floor is and where it comes from.
 
-    The floor is this updater's own release, and it only moves when the updater does. An operator
-    who turned self-update off (or whose updater cannot identify its own container) keeps a floor
-    frozen at the installed release while the agent is updated past it, and the gap grows with
-    every release: at 3.15.0 with the agent on 3.18.0, a compromised control plane can still name
-    3.16.0 and be believed. That is worth a line in `docker logs`, not just a docstring.
+    Two sources: this updater's own baked release, and the release the agent is recorded as
+    being on. The floor is the higher of them, so turning self-update off no longer freezes it at
+    the release the updater was installed as while the agent moves past it.
     """
     own = _own_release()
-    if own is None:
-        logger.info("no baked release: the agent's downgrade floor is off (this is a checkout)")
-        return
-    if _floor() is None:
+    stamped = _read_agent_release(backend)
+    if own is not None and _floor() is None:
         logger.error(
-            "RELEASE is %r, which is not a plain x.y.z; the agent's downgrade floor is OFF. "
+            "RELEASE is %r, which is not a plain x.y.z; this updater contributes no floor. "
             "This image should not have been built - report it.",
             own,
         )
+    floor = _agent_floor(stamped)
+    if floor is None:
+        logger.info(
+            "the agent's downgrade floor is off: no baked release%s",
+            "" if stamped is None else f" and {stamped!r} is not a plain x.y.z",
+        )
         return
-    if settings.self_update:
-        logger.info("the agent is not moved below release %s", own)
-        return
-    logger.warning(
-        "self-update is off, so the agent's downgrade floor stays at release %s even as the "
-        "agent moves past it. Reinstall the updater at the fleet's release to raise it.",
-        own,
+    logger.info(
+        "the agent is not moved below release %s (this updater is %s; the agent is recorded as %s)",
+        ".".join(str(part) for part in floor),
+        own or "a checkout",
+        stamped or "not yet stamped",
     )
+    if stamped is None and not settings.self_update:
+        logger.warning(
+            "self-update is off and nothing has stamped the agent's release yet, so the floor is "
+            "this updater's own until the next update stamps one."
+        )
 
 
 def main() -> None:
@@ -356,7 +436,7 @@ def main() -> None:
         "on" if settings.self_update else "off",
         settings.poll_seconds,
     )
-    _report_floor()
+    _report_floor(backend)
     while True:
         try:
             _tick(backend)

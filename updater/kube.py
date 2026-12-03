@@ -28,13 +28,16 @@ not "this rolls a failed update back", it is:
 * recovery is ``kubectl rollout undo``, by an operator, on a Deployment whose history says exactly
   what changed.
 
-Making the restore survive its own pod needs the previous images written somewhere that outlives
-the process - a Deployment annotation set in the same PATCH, reconciled by whoever comes up next.
-That is ARES-2337, not this change.
+**:meth:`K8sBackend.reconcile` closes that.** The PATCH that moves the images also records the
+previous ones and a deadline, in Deployment annotations, which are metadata and roll nothing.
+Whoever comes up next clears them if the rollout is up, or patches the previous images back once
+the deadline has passed. So the restore no longer depends on this process surviving its own
+change, which under Recreate it usually does not.
 """
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import time
@@ -42,7 +45,15 @@ from pathlib import Path
 
 import httpx
 
-from updater.backend import Role, SelfInspection, UpdatePlan
+from updater.backend import (
+    AGENT_RELEASE_KEY,
+    ROLLBACK_DEADLINE_KEY,
+    ROLLBACK_IMAGES_KEY,
+    ROLLBACK_RELEASE_KEY,
+    Role,
+    SelfInspection,
+    UpdatePlan,
+)
 from updater.config import UpdaterSettings
 
 logger = logging.getLogger("ares.updater.k8s")
@@ -100,6 +111,61 @@ class K8sBackend:
         _said_not_rolled_out = False
         return _image_in(deployment, container=settings.container_name)
 
+    def agent_release(self, settings: UpdaterSettings) -> str | None:
+        """The release annotation this updater stamps when it moves the agent.
+
+        The pod-wide automount is off and the token is projected into the updater container
+        alone, so the agent has no way to write it.
+        """
+        with _client() as kube:
+            deployment = _get_deployment(kube, settings)
+        if deployment is None:
+            return None
+        return (deployment.get("metadata", {}).get("annotations") or {}).get(AGENT_RELEASE_KEY)
+
+    def reconcile(self, settings: UpdaterSettings) -> None:
+        """Finish or undo a move the previous updater process could not see through itself."""
+        with _client() as kube:
+            deployment = _get_deployment(kube, settings)
+            if deployment is None:
+                return
+            annotations = deployment.get("metadata", {}).get("annotations") or {}
+            raw = annotations.get(ROLLBACK_IMAGES_KEY)
+            if not raw:
+                return
+            if _rolled_out(deployment):
+                # the rollout came up: stamp the release it moved to (the floor's record of what is
+                # actually running) and clear the restore point in the same patch.
+                logger.info("the recorded rollout is up; stamping its release and clearing the point")
+                pending = annotations.get(ROLLBACK_RELEASE_KEY)
+                _patch(kube, settings, {"metadata": {"annotations": _stamp_and_clear(pending)}})
+                return
+            try:
+                deadline = float(annotations.get(ROLLBACK_DEADLINE_KEY, "0"))
+            except ValueError:
+                deadline = 0.0
+            if time.time() < deadline:
+                return  # still inside the window the patch allowed it
+            previous = _read_restore_point(raw)
+            if previous is None:
+                _patch(kube, settings, {"metadata": {"annotations": _cleared()}})
+                return
+            logger.error(
+                "the rollout recorded at the last update never came up; restoring %s",
+                ", ".join(f"{c['name']}={c['image']}" for c in previous),
+            )
+            # _cleared() drops the pending release too, so the failed rollout's target is never
+            # stamped. AGENT_RELEASE_KEY was never changed by that attempt, so it still names the
+            # release the agent is on, and the floor is unaffected.
+            _patch(
+                kube,
+                settings,
+                {
+                    "metadata": {"annotations": _cleared()},
+                    "spec": {"template": {"spec": {"containers": previous}}},
+                },
+            )
+
     def inspect_self(self, settings: UpdaterSettings) -> SelfInspection:
         # Deliberately the spec, not the rollout status: mid-roll this updater must still be able
         # to name its own image, or it could never compute a self-target.
@@ -151,7 +217,18 @@ class K8sBackend:
             if not containers:
                 return True
 
-            _patch_images(kube, settings, containers)
+            # One PATCH, because under Recreate this process is usually destroyed between two.
+            # Annotations are metadata, so adding them rolls nothing by itself.
+            annotations: dict[str, str | None] = {
+                ROLLBACK_IMAGES_KEY: json.dumps(previous, separators=(",", ":")),
+                ROLLBACK_DEADLINE_KEY: f"{time.time() + _ROLLOUT_DEADLINE:.0f}",
+            }
+            # The release is recorded as PENDING, not stamped as current yet. Whoever sees the
+            # rollout come up (the success path below, or reconcile) promotes it; a failed rollout
+            # drops it, so the floor is never left on a release that did not run.
+            if plan.agent and plan.release:
+                annotations[ROLLBACK_RELEASE_KEY] = plan.release
+            _patch_images(kube, settings, containers, annotations=annotations)
             logger.info(
                 "patched Deployment %s/%s (%s); waiting for the rollout",
                 namespace,
@@ -160,6 +237,9 @@ class K8sBackend:
             )
             if _await_rollout(kube, settings):
                 logger.info("rollout complete: %s/%s is up", namespace, settings.container_name)
+                # proven up: stamp the release it moved to (agent moves only) and clear the point.
+                stamp = plan.release if plan.agent else None
+                _patch(kube, settings, {"metadata": {"annotations": _stamp_and_clear(stamp)}})
                 return True
 
             logger.error(
@@ -181,18 +261,76 @@ class K8sBackend:
                     ", ".join(f"{c['name']}={c['image']}" for c in previous),
                 )
                 return False
+            _patch(kube, settings, {"metadata": {"annotations": _cleared()}})
             logger.info("rolled back; the agent is on the image it was running")
             return False
 
 
-def _patch_images(kube: httpx.Client, settings: UpdaterSettings, containers: list[dict]) -> None:
-    """Strategic-merge patch: set only these containers' images; k8s rolls the Deployment."""
+def _patch_images(
+    kube: httpx.Client,
+    settings: UpdaterSettings,
+    containers: list[dict],
+    *,
+    annotations: dict[str, str | None] | None = None,
+) -> None:
+    """Strategic-merge patch: set only these containers' images; k8s rolls the Deployment.
+
+    ``annotations`` ride in the same request so the restore point cannot be lost to the pod
+    teardown the image change itself causes.
+    """
+    body: dict = {"spec": {"template": {"spec": {"containers": containers}}}}
+    if annotations:
+        body["metadata"] = {"annotations": annotations}
+    _patch(kube, settings, body)
+
+
+def _patch(kube: httpx.Client, settings: UpdaterSettings, body: dict) -> None:
     resp = kube.patch(
         _deployment_path(_namespace(settings), settings.container_name),
-        json={"spec": {"template": {"spec": {"containers": containers}}}},
+        json=body,
         headers={"Content-Type": "application/strategic-merge-patch+json"},
     )
     resp.raise_for_status()
+
+
+def _cleared() -> dict[str, str | None]:
+    """A strategic-merge patch that removes the restore-point annotations (null deletes a key).
+
+    Includes the pending-release key, so a rollback drops the release the failed rollout was moving
+    to rather than leaving it to be stamped later.
+    """
+    return {ROLLBACK_IMAGES_KEY: None, ROLLBACK_DEADLINE_KEY: None, ROLLBACK_RELEASE_KEY: None}
+
+
+def _stamp_and_clear(release: str | None) -> dict[str, str | None]:
+    """The success patch: clear the restore point and, when there is one, stamp the release that has
+    now actually rolled out. This is the ONLY place AGENT_RELEASE_KEY is written, so the floor can
+    never sit on a release the rollout did not reach (a failed rollout leaves it where it was)."""
+    annotations = _cleared()
+    if release:
+        annotations[AGENT_RELEASE_KEY] = release
+    return annotations
+
+
+def _read_restore_point(raw: str) -> list[dict] | None:
+    """The previous container images recorded at the last update, or None when the annotation is not
+    a readable list of ``{name, image}`` (logged as the reason to clear it).
+
+    Only ``name`` and ``image`` are carried out of each entry, never the whole dict, so nothing in
+    the annotation beyond those two can ride back into the pod template on a restore.
+    """
+    try:
+        parsed = json.loads(raw)
+    except ValueError:
+        logger.error("restore point %r is not readable; clearing it", raw[:200])
+        return None
+    if not isinstance(parsed, list) or not all(
+        isinstance(c, dict) and isinstance(c.get("name"), str) and isinstance(c.get("image"), str)
+        for c in parsed
+    ):
+        logger.error("restore point %r is not a container list; clearing it", raw[:200])
+        return None
+    return [{"name": c["name"], "image": c["image"]} for c in parsed]
 
 
 def _get_deployment(kube: httpx.Client, settings: UpdaterSettings) -> dict | None:

@@ -7,6 +7,7 @@ is deterministic and independent of whatever happens to listen on the test machi
 from __future__ import annotations
 
 import asyncio
+import logging
 
 import pytest
 
@@ -373,3 +374,263 @@ async def test_naming_budget_stops_partway_but_not_the_scan(
 
     assert {h["ip"] for h in hits} == {"10.0.0.5", "10.0.0.6", "10.0.0.7"}  # all ports reported
     assert 0 < len(identity) < 3, identity  # some named, not all
+
+
+# --- what a task may ask for --------------------------------------------------------------------
+#
+# tool_config.ports and timeout_seconds arrive from the control plane and used to be forwarded
+# verbatim. The per-host sweep built one Task per port before any of them ran, so the memory cost
+# tracked the length of the list rather than the concurrency, and a long enough list OOM-killed
+# the agent, which restarted straight into the same task.
+
+# ports no discovery probe touches, so these tests see the sweep alone
+_SWEEP_ONLY = list(range(1000, 1064))
+
+
+async def _accepts_everything(ip: str, port: int, timeout: float) -> str:
+    """A middlebox that completes every handshake it is offered."""
+    return "open"
+
+
+def test_ports_defaults_when_a_task_names_none() -> None:
+    assert scan.validate_ports(None) == list(scan.DEFAULT_PORTS)
+
+
+def test_ports_keeps_the_order_a_reader_of_the_task_sees_and_drops_repeats() -> None:
+    assert scan.validate_ports([443, 80, 443, 22]) == [443, 80, 22]
+
+
+@pytest.mark.parametrize(
+    ("ports", "why"),
+    [
+        ("80,443", "a string is not a list of ports"),
+        ([80, "443"], "one bad element is enough"),
+        ([80, None], "None is not a port"),
+        ([80, True], "bool is an int subclass and True would become port 1"),
+        ([80, 1.5], "a float is not a port"),
+        ([0], "0 is not a port"),
+        ([65536], "65536 is not a port"),
+        ([-1], "negative is not a port"),
+    ],
+)
+def test_a_task_that_asks_for_something_that_is_not_a_port_is_refused(
+    ports: object, why: str
+) -> None:
+    with pytest.raises(scan.TaskConfigError):
+        scan.validate_ports(ports)
+
+
+def test_an_empty_port_list_means_the_defaults_like_none_does() -> None:
+    # scan_cidr already treats [] as the defaults, and ares-v2 forwards scan_config["ports"]
+    # unvalidated, so an empty list reaching validate_ports selects the defaults rather than
+    # failing every scan (one behaviour across both, not two that drift).
+    assert scan.validate_ports([]) == list(scan.DEFAULT_PORTS)
+
+
+def test_a_port_list_longer_than_the_port_space_is_refused() -> None:
+    """The one that mattered: the list is attacker-influenced and nothing bounded its length.
+
+    There are only 65535 ports, so this refuses nothing a real scan could want.
+    """
+    with pytest.raises(scan.TaskConfigError) as refusal:
+        scan.validate_ports([80] * (scan.MAX_PORTS + 1))
+    assert "65535" in str(refusal.value)
+
+
+def test_the_whole_port_space_is_still_allowed() -> None:
+    assert len(scan.validate_ports(list(range(1, 65536)))) == 65535
+
+
+@pytest.mark.parametrize("seconds", [0, -1, "60", True, float("nan"), float("inf")])
+def test_a_budget_that_is_not_a_positive_finite_number_is_refused(seconds: object) -> None:
+    # NaN and Infinity matter on their own: json.loads parses both, and neither is <= 0, so without
+    # the finiteness check a task could set an infinite deadline.
+    with pytest.raises(scan.TaskConfigError):
+        scan.validate_budget(seconds)
+
+
+def test_a_budget_larger_than_a_day_is_refused() -> None:
+    with pytest.raises(scan.TaskConfigError):
+        scan.validate_budget(scan.MAX_BUDGET_SECONDS + 1)
+    assert scan.validate_budget(scan.MAX_BUDGET_SECONDS) == scan.MAX_BUDGET_SECONDS
+
+
+def test_no_budget_stays_no_budget() -> None:
+    assert scan.validate_budget(None) is None
+    assert scan.validate_budget(90) == 90.0
+
+
+def test_a_connect_timeout_is_clamped_rather_than_refused() -> None:
+    """A per-connect timeout is a tuning knob, not a scan's shape, so it is clamped quietly.
+
+    An hour-long connect timeout would hold the whole concurrency budget on dead hosts.
+    """
+    assert scan.clamp_connect_timeout(3600) == scan.MAX_CONNECT_TIMEOUT
+    assert scan.clamp_connect_timeout(0.0) == scan.MIN_CONNECT_TIMEOUT
+    assert scan.clamp_connect_timeout(1.5) == 1.5
+
+
+@pytest.mark.asyncio
+async def test_a_sweep_holds_only_its_concurrency_in_flight(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The fix is about what exists, not only about what runs: tasks are made as they are needed.
+
+    ``asyncio.gather`` over one coroutine per port materialised every Task up front, so the
+    semaphore bounded only how many were dialling and not how many objects were alive.
+    """
+    peak = 0
+    live = 0
+
+    async def _connect(ip: str, port: int, timeout: float) -> str:
+        nonlocal peak, live
+        live += 1
+        peak = max(peak, live)
+        await asyncio.sleep(0)
+        live -= 1
+        return "open" if port == 80 else "closed"
+
+    monkeypatch.setattr(scan, "_connect", _connect)
+    hits = await scan_cidr("10.0.0.1/32", list(range(1, 400)), concurrency=4)
+
+    assert peak <= 4
+    assert [h["port"] for h in hits] == [80]
+
+
+@pytest.mark.asyncio
+async def test_phase_two_sweeps_every_live_host_through_one_chunk_pool(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The sweep pool is per task, not per host: a chunk's live hosts drain ONE shared worklist.
+
+    Before this, ``run_chunk`` started one ``_sweep`` (its own pool) per live host, so a /24 of
+    answering hosts held live_hosts x concurrency worker coroutines at once. This checks the
+    restructured pool still sweeps each live host's full list and attributes the hit to the right
+    host; the dialling stays bounded by the shared semaphore throughout.
+    """
+    peak = 0
+    live = 0
+
+    async def _connect(ip: str, port: int, timeout: float) -> str:
+        nonlocal peak, live
+        live += 1
+        peak = max(peak, live)
+        await asyncio.sleep(0)
+        live -= 1
+        if port == 445:
+            return "closed"  # a RST still proves the host is up (phase 1 liveness)
+        if ip == "10.0.0.3" and port == 1001:
+            return "open"
+        return "down"
+
+    monkeypatch.setattr(scan, "_connect", _connect)
+    hits = await scan_cidr("10.0.0.0/29", _SWEEP_ONLY, concurrency=4)
+
+    assert peak <= 4
+    assert [(h["ip"], h["port"]) for h in hits] == [("10.0.0.3", 1001)]
+
+
+# --- a range-wide responder is one finding, not a million ---------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_a_host_that_accepts_everything_is_reported_once_not_per_port(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A middlebox that completes every handshake is not running 64 services.
+
+    agent/reachability.py has had this check for the same reason; the task scanner did not, so
+    one such device on a scanned range multiplied the whole task's result set by the port count.
+    """
+    monkeypatch.setattr(scan, "_connect", _accepts_everything)
+    hits = await scan_cidr("10.0.0.1/32", _SWEEP_ONLY)
+
+    assert len(hits) == 1
+    # port None, not 0: ares-v2 ingests port 0 as a SERVICE on port 0 named "unknown", but there is
+    # no service here; None is recorded as a host with no service.
+    assert hits[0]["port"] is None
+    assert "wholesale" in hits[0]["evidence"]
+    assert str(len(_SWEEP_ONLY)) in hits[0]["evidence"]
+
+
+@pytest.mark.asyncio
+async def test_a_wholesale_responder_is_not_named(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Naming it would spend a PTR, a TLS handshake and a NetBIOS query per address on an answer
+    that says nothing: it accepted every port, so nothing it returns identifies it."""
+    asked: list[str] = []
+
+    async def _identify(self, ip: str, open_ports: dict[int, str]) -> dict | None:
+        asked.append(ip)
+        return None
+
+    monkeypatch.setattr(scan, "_connect", _accepts_everything)
+    monkeypatch.setattr(scan._Scan, "_identify", _identify)
+    await scan_cidr("10.0.0.1/32", _SWEEP_ONLY, identity=scan.IdentityProbe())
+
+    assert asked == []
+
+
+@pytest.mark.asyncio
+async def test_a_host_with_several_real_services_is_still_named(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The counterpart: an ordinary server must still be named, which is the risk of the check."""
+    asked: list[str] = []
+
+    async def _identify(self, ip: str, open_ports: dict[int, str]) -> dict | None:
+        asked.append(ip)
+        return None
+
+    # port 80 answers (refused is enough) so phase 1 calls the host alive and phase 2 runs
+    topology = {("10.0.0.1", 80): "closed"}
+    topology.update({("10.0.0.1", p): "open" for p in (1001, 1002, 1003)})
+    monkeypatch.setattr(scan, "_connect", _fake_connect(topology))
+    monkeypatch.setattr(scan._Scan, "_identify", _identify)
+    await scan_cidr("10.0.0.1/32", _SWEEP_ONLY, identity=scan.IdentityProbe())
+
+    assert asked == ["10.0.0.1"]
+
+
+@pytest.mark.asyncio
+async def test_a_host_with_several_real_services_is_still_expanded(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The ratio has to leave an ordinary server alone, which is the whole risk of the check."""
+    open_ports = {1001, 1002, 1003, 1004, 1005}
+    topology: dict[tuple[str, int], str] = {("10.0.0.1", 80): "closed"}
+    topology.update({("10.0.0.1", p): "open" for p in open_ports})
+    monkeypatch.setattr(scan, "_connect", _fake_connect(topology))
+
+    hits = await scan_cidr("10.0.0.1/32", _SWEEP_ONLY)
+    assert {h["port"] for h in hits} == open_ports
+
+
+@pytest.mark.asyncio
+async def test_a_short_port_list_is_never_called_wholesale(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Two of four ports open is an ordinary host; the ratio means nothing on a list that short."""
+    topology = {("10.0.0.1", 80): "closed", ("10.0.0.1", 1001): "open", ("10.0.0.1", 1002): "open"}
+    monkeypatch.setattr(scan, "_connect", _fake_connect(topology))
+
+    hits = await scan_cidr("10.0.0.1/32", [1001, 1002, 1003, 1004])
+    assert {h["port"] for h in hits} == {1001, 1002}
+
+
+@pytest.mark.asyncio
+async def test_results_stop_at_the_ceiling_and_say_so(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The sweep's own ceiling is hosts x ports, which the scanned network decides, not this box.
+
+    Truncation is logged rather than silent, so an operator can narrow the range and see the rest.
+    """
+    monkeypatch.setattr(scan, "MAX_HITS", 10)
+    topology = {(f"10.0.0.{host}", port): "open" for host in range(1, 9) for port in (22, 80)}
+    monkeypatch.setattr(scan, "_connect", _fake_connect(topology))
+
+    with caplog.at_level(logging.WARNING, logger="ares.agent.scan"):
+        hits = await scan_cidr("10.0.0.0/28", [22, 80])
+
+    assert len(hits) == 10
+    assert "dropping" in caplog.text.lower()
