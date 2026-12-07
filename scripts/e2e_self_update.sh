@@ -7,7 +7,7 @@
 #   1.0.1 -> 1.0.2   that successor does the same again (a stamp it inherited would break this)
 #   1.0.2 -> 9.9.9   the 9.9.9 updater crashes on start: the agent moves, the 1.0.2 updater stays
 #                    in charge and leaves nothing behind
-#   self-update off  ARES_UPDATE_SELF_UPDATE=false moves the agent only
+#   9.9.9 -> 9.9.10  ARES_UPDATE_SELF_UPDATE=false moves the agent only
 #   1.0.2 -> 1.0.0   an older release is refused: nothing moves
 #   1.0.2 -> 1.0.0   with ARES_UPDATE_ALLOW_DOWNGRADE, the agent moves back and never the
 #                    updater
@@ -90,8 +90,8 @@ if [ -z "$BASE" ]; then
     BASE=ares-updater:e2e
 fi
 
-echo "==> Publish agent and updater versions 1.0.0, 1.0.1, 1.0.2 and 9.9.9"
-for v in 1.0.0 1.0.1 1.0.2 9.9.9; do
+echo "==> Publish agent and updater versions 1.0.0, 1.0.1, 1.0.2, 9.9.9 and 9.9.10"
+for v in 1.0.0 1.0.1 1.0.2 9.9.9 9.9.10; do
     printf 'FROM alpine:3.20\nLABEL e2e.version=%s\nCMD ["sleep", "infinity"]\n' "$v" |
         docker build -q -t "$REG/ares-agent:$v" - >/dev/null || exit 1
     # each updater image knows its own release, as Dockerfile.updater's RELEASE file gives it
@@ -156,15 +156,18 @@ else
     updater_logs
 fi
 
-# The updater runs 1.0.1 and the target is 1.0.2, so the move is FORWARD: the agent's rollback
-# floor is the updater's own release, and a 1.0.2 updater would refuse to take the agent to 1.0.1.
+# THE TARGET IS ABOVE WHAT THE AGENT IS ON, not merely above this updater's own release. The
+# agent's floor is the HIGHER of the two (`_agent_floor`), so with the agent left on 9.9.9 by
+# Test 3 the old target of 1.0.2 is a downgrade and is refused, however new the updater is. That
+# is the point of the floor following the agent: a 1.0.1 updater beside a 9.9.9 agent must not
+# accept 1.0.2 from the control plane and undo everything fixed in between.
 echo "==> Test 4: ARES_UPDATE_SELF_UPDATE=false moves the agent only"
 start_updater 1.0.1 -e ARES_UPDATE_SELF_UPDATE=false
-target 1.0.2
-if wait_for 120 "agent on 1.0.2" sh -c "[ \"\$(docker inspect -f '{{.Config.Image}}' $AGENT)\" = '$REG/ares-agent:1.0.2' ]"; then
+target 9.9.10
+if wait_for 120 "agent on 9.9.10" sh -c "[ \"\$(docker inspect -f '{{.Config.Image}}' $AGENT)\" = '$REG/ares-agent:9.9.10' ]"; then
     sleep 6  # several poll intervals: long enough for a handoff it should not start
     [ "$(image_of "$UPDATER")" = "$REG/ares-updater:1.0.1" ] && [ -z "$(leftovers)" ] &&
-        ok "the agent moved to 1.0.2 and the updater stayed on 1.0.1" ||
+        ok "the agent moved to 9.9.10 and the updater stayed on 1.0.1" ||
         bad "updater=$(image_of "$UPDATER") leftovers=$(leftovers | tr '\n' ' ')"
 else
     bad "agent=$(image_of "$AGENT")"

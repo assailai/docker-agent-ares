@@ -198,11 +198,15 @@ those bytes, and rewrites each reference to `repo:tag@sha256:...` so the kubelet
 that was verified rather than whatever the tag points at when a node happens to pull it. It leaves
 the file untouched if anything fails to verify, and running it twice changes nothing.
 
-Be clear about what this is: unlike Compose above, **nothing enforces it**. `kubectl` has no
-variable substitution, so the manifest cannot refuse to apply without the digests — applying the
-bare tag works, and the `ares-updater` container it starts holds a ServiceAccount that can patch
-this Deployment. It is a step in the documented install, not a gate. If you need it enforced, that
-is what an admission policy (Kyverno, Sigstore's policy-controller) is for.
+**That step is not optional.** The manifest ships with a placeholder digest of all zeros, which
+no image has, so applying the file as downloaded leaves the pod in `ImagePullBackOff` rather than
+starting an image nobody checked. `kubectl` has no variable substitution and a release's digest
+does not exist until that release is built, so a placeholder that cannot resolve is how the file
+fails in the safe direction. If you see that pull error, run `verify-images.sh` against the
+manifest and apply again.
+
+It still binds only this manifest. For a cluster-wide rule that no unsigned image may run at all,
+that is what an admission policy (Kyverno, Sigstore's policy-controller) is for.
 
 To opt out of auto-update, delete the `ares-updater` container plus its ServiceAccount, Role, and
 RoleBinding, and update the image through your own pipeline instead.
@@ -258,14 +262,14 @@ The agent is configured entirely through environment variables (all prefixed `AR
 |----------|---------|-------------|
 | `ARES_TOKEN` | *(required)* | One-time registration token from the dashboard. The agent exits with a clear message if it is missing. |
 | `ARES_URL` | `https://ares.assailai.com` | Base URL of the Ares control plane. Override when self-hosting. |
-| `ARES_NETWORKS` | *(auto-detected)* | Comma-separated CIDRs to scan, e.g. `10.0.0.0/24,192.168.1.0/24`. Overrides auto-detection and switches network discovery off entirely: an explicit list is a decision, so nothing widens it — including a scan task, which the agent refuses if its target is not inside this list. You can also edit the networks in the dashboard after enrollment. |
+| `ARES_NETWORKS` | *(auto-detected)* | Comma-separated CIDRs to scan, e.g. `10.0.0.0/24,192.168.1.0/24`. Overrides auto-detection and switches network discovery off entirely: an explicit list is a decision, so nothing widens it — including a scan task, which the agent refuses if its target is not inside this list. It is also a ceiling on the data-plane tunnel: the agent will not dial a *private* address outside this list even if ares pushes it, so the pin keeps the agent off other internal segments. Approved public hosts (an interactive-login endpoint such as Okta or Entra, a CDN) stay reachable, since the pin is about internal segments, not the public internet. You can also edit the networks in the dashboard after enrollment. |
 | `ARES_SCAN_SCOPE` | `reachable` | How broadly to scan when `ARES_NETWORKS` is unset. See [Network discovery](#network-discovery). `reachable` (default), `supernet16`, `attached`, `rfc1918`, `host-all`. |
 | `ARES_REACH_PROBE` | `true` | Whether `reachable` runs its active probe of private space, as opposed to reading the machine's routing and neighbour tables only. |
 | `ARES_REACH_BUDGET_SECONDS` | `600` | Wall clock the probe may spend. When it runs out the agent advertises what it found and logs the truncation. |
 | `ARES_REACH_REFRESH_SECONDS` | `21600` | How often to look again, so a network that appears after the install is picked up. `0` runs discovery once, at startup. Only applies while **Rescan automatically** is on in the dashboard; see [Automatic rescans](#automatic-rescans). |
 | `ARES_AGENT_NAME` | *(host name)* | Friendly name shown in the dashboard. |
 | `ARES_LOG_LEVEL` | `INFO` | `DEBUG`, `INFO`, `WARNING`, or `ERROR`. |
-| `ARES_INSECURE` | `false` | Skip TLS verification. Local and staging URLs only; the agent refuses to start with this set against a production URL. |
+| `ARES_INSECURE` | `false` | Skip TLS verification, and allow a plaintext `http://` URL at all. Only for the local and staging hosts the agent names in `_INSECURE_OK_HOSTS`; it refuses to start against any other, whether the URL is `http` or `https`. |
 | `ARES_CA_BUNDLE` | *(none)* | Extra CA roots to trust, as a PEM file or a directory of them. Rarely needed: the agent already trusts this host's CA store (see [TLS inspection](#tls-inspection-corporate-proxy)). Set it only for a root that is in neither the host store nor `/certs`. |
 | `ARES_HOST_ALIASES` | *(none)* | Static `name=address` pins, comma or space separated, e.g. `sso.acme.internal=10.1.2.3`. Rarely needed: the agent already reads this host's `/etc/hosts` (see [Name resolution](#name-resolution)). Set it only for a pin that is not in there. |
 | `ARES_DNS` | *(none)* | Extra resolvers for the container, comma separated. Read by the install command, not the agent. Only needed when this host's own resolver cannot answer an internal name. |
@@ -601,8 +605,10 @@ Notes:
 - **Updates only go forward.** The version handoff is the untrusted half of the chain: it comes
   from the control plane, and the agent container is what writes it. A signature proves the
   artifact, not that the version is the current one, so without this an old but genuinely signed
-  release would reintroduce every vulnerability fixed since. The updater refuses a target older
-  than its own release, and refuses one that is no release at all (`latest`, a `sha-...` build, a
+  release would reintroduce every vulnerability fixed since. The updater refuses a target below its
+  rollback floor, which is the higher of its own baked release and the release the agent is recorded
+  as being on, so turning self-update off no longer freezes the floor while the agent moves past it.
+  It also refuses a target that is no release at all (`latest`, a `sha-...` build, a
   branch tag; CI signs those too). For a deliberate rollback, set
   `ARES_UPDATE_ALLOW_DOWNGRADE=true` on the updater, or reinstall at the version you want
   (`ARES_VERSION=3.14.3 bash scripts/bootstrap.sh`). It never lets the updater move *itself* back:

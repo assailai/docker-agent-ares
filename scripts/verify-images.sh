@@ -39,8 +39,8 @@
 set -euo pipefail
 
 # Defaults to the current pinned release; override with ARES_VERSION=X.Y.Z or ARES_IMAGE=<full ref>.
-IMAGE="${ARES_IMAGE:-docker.io/assailai/ares-agent:${ARES_VERSION:-3.16.0}}"
-UPDATER_IMAGE="${ARES_UPDATER_IMAGE:-docker.io/assailai/ares-updater:${ARES_VERSION:-3.16.0}}"
+IMAGE="${ARES_IMAGE:-docker.io/assailai/ares-agent:${ARES_VERSION:-3.17.0}}"
+UPDATER_IMAGE="${ARES_UPDATER_IMAGE:-docker.io/assailai/ares-updater:${ARES_VERSION:-3.17.0}}"
 # cosign, to check both images before either one runs. By DIGEST, and from Sigstore rather than
 # from our own updater image: a substituted ares-updater must not be the thing that vouches for
 # itself. v3.1.4, the version Dockerfile.updater builds from source; the same digest is served from
@@ -53,6 +53,10 @@ COSIGN_IDENTITY='^https://github\.com/assailai/docker-agent-ares/\.github/workfl
 COSIGN_ISSUER="https://token.actions.githubusercontent.com"
 # Every Ares image reference this script will touch in a file, tag or digest form alike.
 ARES_IMAGE_PATTERN='docker\.io/assailai/ares-(agent|updater):[A-Za-z0-9_][A-Za-z0-9._-]*(@sha256:[0-9a-f]{64})?'
+# The placeholder digest deploy/k8s/ares-agent.yaml ships with (64 zeros). No image has it, so a
+# manifest applied before this script has run cannot pull. Treated as "not pinned yet", not as a
+# digest to verify. Written out as a literal so it is readable and greppable.
+PLACEHOLDER_DIGEST="sha256:0000000000000000000000000000000000000000000000000000000000000000"
 
 if [ -t 1 ]; then
     RED='\033[0;31m'; GREEN='\033[0;32m'; BLUE='\033[0;34m'; BOLD='\033[1m'; NC='\033[0m'
@@ -161,6 +165,16 @@ cosign_ca_args() {
     fi
 }
 
+# The first release whose images carry the cosign annotations (ares.image / ares.release). Anything
+# older was signed before this scheme, so it has only the bare signature to check. In step with
+# updater/verify.py's _ANNOTATED_SINCE and the sign step in .github/workflows/docker-build.yml.
+ANNOTATED_SINCE="3.17.0"
+
+# true when $1 is a lower x.y.z release than $2 (semantic-version order via sort -V).
+version_lt() {
+    [ "$1" != "$2" ] && [ "$(printf '%s\n%s\n' "$1" "$2" | sort -V | head -n1)" = "$1" ]
+}
+
 # Pull an image, check the publisher signed the exact bytes we got, and print the digest reference
 # to run instead of the tag. Returns non-zero when anything about that fails.
 #
@@ -170,8 +184,23 @@ cosign_ca_args() {
 # substituted updater then decides every later verification. It cannot forge a cosign signature,
 # so this is the check it could not pass.
 verify_image() {
-    local ref="$1" repo digest ca_dir
+    local ref="$1" repo digest ca_dir role wanted
     repo="$(repo_of "$ref")"
+    # Which image and which release this reference is meant to be, taken from the reference
+    # itself. cosign then has to find a signature carrying both, so a genuine signature over the
+    # wrong bytes (an older digest, or the other image's) no longer satisfies the check.
+    case "$repo" in
+        */ares-agent)   role="agent" ;;
+        */ares-updater) role="updater" ;;
+        *) error "$ref is not an Ares image"; return 1 ;;
+    esac
+    # the requested release, when the reference names one. A digest-only reference names none,
+    # and a branch or sha tag is not a release; the role annotation is still required in both.
+    wanted="${ref%%@*}"; wanted="${wanted##*:}"
+    case "$wanted" in
+        [0-9]*.[0-9]*.[0-9]*) ;;
+        *) wanted="" ;;
+    esac
     if ! "$RUNTIME" pull "$ref" >/dev/null 2>&1; then
         error "Could not pull $ref"
         return 1
@@ -199,6 +228,18 @@ verify_image() {
     cosign_args+=("$COSIGN_IMAGE" verify "$digest"
         --certificate-identity-regexp "$COSIGN_IDENTITY"
         --certificate-oidc-issuer "$COSIGN_ISSUER")
+    # A pre-3.17.0 release predates the annotation scheme, so a deliberate rollback to one (the
+    # documented `ARES_VERSION=3.14.3 bash scripts/bootstrap.sh`) has only the bare signature to
+    # verify: requiring an annotation it cannot carry would refuse a genuinely signed image. 3.17.0
+    # and later, and every non-release build, carry ares.image; releases also carry ares.release.
+    if [ -n "$wanted" ] && version_lt "$wanted" "$ANNOTATED_SINCE"; then
+        :  # pre-annotation release: verify the signature alone
+    else
+        cosign_args+=(-a "ares.image=$role")
+        if [ -n "$wanted" ]; then
+            cosign_args+=(-a "ares.release=$wanted")
+        fi
+    fi
     if ! "$RUNTIME" "${cosign_args[@]}" >/dev/null 2>&1; then
         return 1
     fi
@@ -307,8 +348,14 @@ pin_manifest() {
         [ -n "$ref" ] || continue
         # Verify the reference AS WRITTEN: if it already carries a digest, that digest is what
         # kubelet will pull, so that is what has to be signed - not whatever the tag says today.
-        if ! verified="$(verify_image "$ref")"; then
-            cannot_verify "$ref" "$verified"
+        # The shipped placeholder names no image at all, so strip it and verify the tag, which
+        # is what the operator is asking to be pinned.
+        local asked="$ref"
+        if [ "${ref##*@}" = "$PLACEHOLDER_DIGEST" ]; then
+            asked="${ref%@*}"
+        fi
+        if ! verified="$(verify_image "$asked")"; then
+            cannot_verify "$asked" "$verified"
         fi
         # verify_image answers in canonical repo@sha256:... form, so compare the DIGEST rather
         # than the whole reference: "repo:tag@sha256:x" and "repo@sha256:x" are the same bytes.
@@ -332,7 +379,7 @@ pin_manifest() {
             -e "s|${escaped}(@sha256:[0-9a-f]{64})?$|${pinned}|" \
             -e "s|${escaped}(@sha256:[0-9a-f]{64})?([^A-Za-z0-9._@-])|${pinned}\2|g" \
             "$tmp" && rm -f "${tmp}.pinned"
-        info "Verified $ref"
+        info "Verified $asked"
         info "  pinned to ${pinned##*@}"
     done <<< "$refs"
 

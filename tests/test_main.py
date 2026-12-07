@@ -8,8 +8,10 @@ than silently going on as the agent it already was."""
 from __future__ import annotations
 
 import asyncio
+import ipaddress
 import logging
 import time
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 from unittest.mock import Mock
@@ -517,24 +519,51 @@ def test_startup_names_an_unparseable_ares_networks_entry(
     assert "'oops'" in caplog.records[0].getMessage()
 
 
-async def test_run_task_warns_but_still_scans_outside_the_detected_scope(
+@pytest.fixture(autouse=True)
+def _scope_bound_default() -> Iterator[None]:
+    """Stand in for what ``run`` does before serving: seed the scan ceiling.
+
+    ``_scope_bound`` is module state ``run`` seeds from the networks the agent registers with and
+    discovery widens afterwards. Every task test here targets private space, so seed the private
+    space; the tests that are ABOUT the ceiling set it themselves. Restored after each test, so
+    nothing leaks into the next one.
+    """
+    before = list(main._scope_bound["networks"])
+    main._scope_bound["networks"] = [
+        ipaddress.ip_network(cidr) for cidr in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")
+    ]
+    yield
+    main._scope_bound["networks"] = before
+
+
+def _detected(monkeypatch: pytest.MonkeyPatch, networks: list[str]) -> None:
+    """Put ``networks`` where a reachability answer would, bound and reported alike."""
+    monkeypatch.setitem(main._reachable, "networks", networks)
+    parsed, _ = main._parse_networks(networks)
+    monkeypatch.setitem(main._scope_bound, "networks", parsed)
+
+
+async def test_run_task_refuses_a_target_outside_the_detected_scope(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """Without ARES_NETWORKS the scope is whatever re-detection last worked out, which is evidence
-    of reachability rather than an authorization - and it narrows as well as widens, so enforcing it
-    would refuse legitimate tasks whenever a task and a re-detect crossed. The operator gets the one
-    line they need to notice drift, and the knob that makes it a hard ceiling."""
+    """Without ARES_NETWORKS the ceiling is what this agent worked out for itself, and it is a
+    ceiling rather than a warning. It used to scan and log, so the task issuer alone decided what
+    a default-configured agent reached: a public /24, 169.254.0.0/16 or a /1 were all scannable
+    by asking. The union of everything detected since start cannot narrow, which is what made the
+    old objection to enforcing it go away."""
     seen = _scope_probe(monkeypatch)
     monkeypatch.setattr(main.settings, "networks", "")
-    monkeypatch.setitem(main._reachable, "networks", ["10.0.0.0/8"])
+    _detected(monkeypatch, ["10.0.0.0/8"])
 
     with caplog.at_level(logging.WARNING, logger="ares.agent"):
         await main._run_task("tok", {"id": "t1", "target_network": "203.0.113.0/24"})
 
-    assert seen.scanned == ["203.0.113.0/24"]  # scanned, by choice
+    assert seen.scanned == []
+    assert len(seen.failed) == 1  # refused, and reported as failed exactly once
+    assert "scope refused" in seen.failed[0]
     warning = caplog.records[0].getMessage()
     assert "outside every network this agent detected" in warning
-    assert "ARES_NETWORKS" in warning  # and says how to make it enforceable
+    assert "ARES_NETWORKS" in warning  # and says how to widen it on purpose
 
 
 async def test_run_task_is_quiet_about_a_target_it_detected(
@@ -542,7 +571,7 @@ async def test_run_task_is_quiet_about_a_target_it_detected(
 ) -> None:
     seen = _scope_probe(monkeypatch)
     monkeypatch.setattr(main.settings, "networks", "")
-    monkeypatch.setitem(main._reachable, "networks", ["10.0.0.0/8"])
+    _detected(monkeypatch, ["10.0.0.0/8"])
 
     with caplog.at_level(logging.WARNING, logger="ares.agent"):
         await main._run_task("tok", {"id": "t1", "target_network": "10.4.0.0/24"})
@@ -551,20 +580,36 @@ async def test_run_task_is_quiet_about_a_target_it_detected(
     assert caplog.records == []
 
 
-async def test_run_task_does_not_call_an_empty_detection_drift(
+async def test_run_task_refuses_everything_before_the_bound_is_seeded(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """The first task can beat the first reachability probe; an empty answer is "not yet", not
-    "outside the scope"."""
+    """``run`` seeds the bound from the networks it registers with, before any task can arrive, so
+    an empty one means this process has not got that far. Refuse rather than scan: "we have not
+    worked out our own scope yet" is not a reason to accept whatever is sent."""
     seen = _scope_probe(monkeypatch)
     monkeypatch.setattr(main.settings, "networks", "")
-    monkeypatch.setitem(main._reachable, "networks", [])
+    _detected(monkeypatch, [])
 
     with caplog.at_level(logging.WARNING, logger="ares.agent"):
         await main._run_task("tok", {"id": "t1", "target_network": "10.4.0.0/24"})
 
-    assert seen.scanned == ["10.4.0.0/24"]
-    assert caplog.records == []
+    assert seen.scanned == []
+    assert "no network of its own yet" in caplog.records[0].getMessage()
+
+
+async def test_the_scan_ceiling_only_ever_widens(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A re-detect that loses a network must not refuse a task for one it found earlier: that
+    crossing is exactly why this was advisory before."""
+    seen = _scope_probe(monkeypatch)
+    monkeypatch.setattr(main.settings, "networks", "")
+    _detected(monkeypatch, [])
+    main._widen_scope_bound(["10.4.0.0/24"])
+    main._widen_scope_bound(["192.168.5.0/24"])  # a later answer that dropped 10.4
+
+    await main._run_task("tok", {"id": "t1", "target_network": "10.4.0.0/24"})
+    await main._run_task("tok", {"id": "t2", "target_network": "192.168.5.0/24"})
+
+    assert seen.scanned == ["10.4.0.0/24", "192.168.5.0/24"]
 
 
 async def test_run_task_reports_a_refusal_exactly_once(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -886,16 +931,16 @@ def test_the_enrollment_token_never_renders_in_a_log_or_repr() -> None:
     [
         "http://localhost:8080",
         "https://host.docker.internal",
-        "https://box.local",
-        "https://staging.internal.example",  # legacy substring match, kept
-        "https://staging.assailai.com",
-        "https://peregrine.ares.assailai.com",  # any non-prod *.assailai.com
-        "https://pr-42.assailai.com",
+        "https://ares-api:8000",
+        "https://staging.ares.assailai.com",  # the ares-v2 staging control plane
+        "https://sidewinder-staging.ares.assailai.com",  # the Sidewinder staging control plane
+        "https://peregrine.ares.assailai.com",
+        "https://pr-42.preview.ares.assailai.com",  # the one pattern, on the preview wildcard zone
     ],
 )
-def test_insecure_allowed_for_local_staging_and_nonprod_assailai(url: str) -> None:
-    # ARES_INSECURE skips TLS verification, so it is only tolerable off production. Every host
-    # here is local, staging, or a non-production *.assailai.com environment.
+def test_insecure_allowed_for_the_named_local_and_vendor_hosts(url: str) -> None:
+    # ARES_INSECURE skips TLS verification, so every host that satisfies the gate is named here
+    # by hand: a loopback/dev host, a vendor staging host, or a vendor PR preview.
     assert main._insecure_allowed(url) is True
 
 
@@ -907,11 +952,36 @@ def test_insecure_allowed_for_local_staging_and_nonprod_assailai(url: str) -> No
         "https://example.com",
         "https://not-assailai.com",  # a look-alike must not match the suffix
         "https://assailai.com.evil.net",
+        # The three shapes the gate used to admit, and why each was wrong:
+        "https://staging.evil.example",  # "staging" in host: an attacker picks the name
+        "https://ares.staging.customer.example",  # ...including a real production self-host
+        "https://box.local",  # .local is mDNS space anything on the LAN can answer for
+        "https://anything.assailai.com",  # a suffix test covers a wildcard record added later
+        "https://pr-42.preview.ares.assailai.com.evil.net",  # the preview pattern is anchored at both ends
+        # names that do not exist in ares-v2 and used to be admitted by the wrong list:
+        "https://staging.assailai.com",  # the real host is staging.ares.assailai.com
+        "https://pr-42.assailai.com",  # the real host is pr-<n>.preview.ares.assailai.com
+        "https://pr-42.preview.assailai.com",  # missing the ares label
+        "https://prX.preview.ares.assailai.com",  # the number is required
     ],
 )
 def test_insecure_denied_for_production_and_foreign_hosts(url: str) -> None:
     # production keeps a verified certificate, and a look-alike domain must never qualify.
     assert main._insecure_allowed(url) is False
+
+
+@pytest.mark.parametrize(
+    "url", ["http://ares.assailai.com", "http://customer-host.example", "ws://anything"]
+)
+def test_plaintext_is_recognised_whatever_the_host(url: str) -> None:
+    """``run`` refuses a non-https ARES_URL unless the insecure gate also passes, so plaintext is
+    exactly as gated as unverified TLS. It used to be accepted in silence."""
+    assert main._is_plaintext(url) is True
+    assert main._insecure_allowed(url) is False
+
+
+def test_https_to_a_gated_host_is_not_plaintext() -> None:
+    assert main._is_plaintext("https://ares.assailai.com") is False
 
 
 # --- which identity a start serves under --------------------------------------------------------
