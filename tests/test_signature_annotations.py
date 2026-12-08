@@ -67,6 +67,7 @@ runtime() {{
 RUNTIME=runtime
 {_function("version_lt", script)}
 {_function("repo_of", script)}
+{_function("ensure_cosign", script)}
 {_function("verify_image", script)}
 verify_image "$1" >/dev/null
 """

@@ -325,10 +325,8 @@ version_lt() {
     [ "$1" != "$2" ] && [ "$(printf '%s\n%s\n' "$1" "$2" | sort -V | head -n1)" = "$1" ]
 }
 
-# What cosign's conclusive error line most likely means on this host, as one line an operator can
-# act on. This exists because the installer used to discard cosign's output and print three
-# guesses, so a customer's screenshot could not say which one had happened. The patterns are
-# cosign's own wording, captured from the pinned build against a real engine:
+# what cosign's conclusive error line most likely means on this host, in one line an operator can
+# act on. The patterns are the pinned build's own wording, captured against a real engine:
 #   wrong annotation or signer   "no matching signatures: missing or incorrect annotation"
 #   unsigned image               "no signatures found"
 #   no route out                 "dial tcp: lookup tuf-repo-cdn.sigstore.dev ... network is unreachable"
@@ -352,9 +350,8 @@ cosign_advice() {
     esac
 }
 
-# The arguments, each quoted for a POSIX shell where it needs to be, so a printed command pastes
-# back as the command that ran. The reproduce line used to name the tag and none of the -a
-# annotations, which from 3.17.0 on was not the check that had failed.
+# quote each argument for the shell where it needs it, so a printed command pastes back as the one
+# that ran: the digest, the CA mounts and the -a annotations, not a tidied-up version of them.
 shell_words() {
     local arg out=""
     for arg in "$@"; do
@@ -365,6 +362,18 @@ shell_words() {
         out="${out:+$out }$arg"
     done
     printf '%s' "$out"
+}
+
+# pull cosign if this host does not have it yet. It is a separate step so that a host which cannot
+# fetch cosign is told so, not handed a report about the image's signature. A copy already here
+# is the same bytes, since it is pinned by digest.
+ensure_cosign() {
+    "$RUNTIME" image inspect "$COSIGN_IMAGE" >/dev/null 2>&1 && return 0
+    local out
+    out="$("$RUNTIME" pull "$COSIGN_IMAGE" 2>&1)" && return 0
+    error "Could not pull cosign ($COSIGN_IMAGE): $(first_error_line "$out")"
+    error "This host has to reach ghcr.io for it. Mirroring cosign internally? Point ARES_COSIGN_IMAGE at the mirror (by digest)."
+    return 1
 }
 
 # Pull an image, check the publisher signed the exact bytes we got, and print the digest reference
@@ -434,17 +443,9 @@ verify_image() {
             cosign_args+=(-a "ares.release=$wanted")
         fi
     fi
-    # cosign on its own first, so a host that cannot fetch cosign is told that, rather than handed
-    # the report of an image that failed its signature check. Pulled only when absent: it is
-    # pinned by digest, so a copy already here is the same bytes.
-    if ! "$RUNTIME" image inspect "$COSIGN_IMAGE" >/dev/null 2>&1 \
-        && ! out="$("$RUNTIME" pull "$COSIGN_IMAGE" 2>&1)"; then
-        error "Could not pull cosign ($COSIGN_IMAGE): $(first_error_line "$out")"
-        error "This host has to reach ghcr.io for it. Mirroring cosign internally? Point ARES_COSIGN_IMAGE at the mirror (by digest)."
-        return 1
-    fi
-    # cosign's own words, not a guess. Its output used to go to /dev/null, which left a failed
-    # install with three possible causes and no way to tell them apart from the report.
+    ensure_cosign || return 1
+    # keep cosign's output: its error line is the only thing that tells a proxy from a blocked
+    # route from a bad signature.
     if ! out="$("$RUNTIME" "${cosign_args[@]}" 2>&1)"; then
         local said
         said="$(first_error_line "$out")"
@@ -466,9 +467,8 @@ verify_images() {
         if [ "$which" = "UPDATER_IMAGE" ] && [ -n "${ARES_DISABLE_AUTOUPDATE:-}" ]; then
             continue
         fi
-        # verify_image's own lines say which step failed and why. They are on its stdout, which
-        # this captures, so they have to be printed again or the operator never sees them: that is
-        # how "Could not pull" and cosign's error both used to vanish from this report.
+        # verify_image reports on its stdout, which this captures: print what it said, or the
+        # operator never sees why.
         if ! verified="$(verify_image "$ref")"; then
             error "Could not verify $ref against the Ares publisher. Nothing has been started."
             [ -z "$verified" ] || printf '%s\n' "$verified"

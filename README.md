@@ -121,9 +121,9 @@ socket, so an image substituted there is root on the host. A digest cannot be re
 Re-run it after a version bump, or point it at another release with `ARES_VERSION=X.Y.Z`. It is
 fail-closed, exactly like the bootstrap script below: a host that cannot reach ghcr.io (for
 cosign), Fulcio or Rekor fails here rather than starting a container it could not verify. Point
-`ARES_COSIGN_IMAGE` at an internal mirror if that is your situation. When it fails it prints
-cosign's own error and what it means; see
-[When the installer cannot verify an image](#when-the-installer-cannot-verify-an-image).
+`ARES_COSIGN_IMAGE` at an internal mirror if that is your situation. If it fails, the report quotes
+cosign, and [When the installer cannot verify an image](#when-the-installer-cannot-verify-an-image)
+says what each error means.
 
 See [docker-compose.yml](docker-compose.yml) for the full configuration.
 
@@ -168,9 +168,9 @@ Before it starts anything, the installer cosign-verifies both images against the
 and then runs the verified **digest** rather than the tag. It fails closed: if it cannot verify,
 nothing is started. That means a host which cannot reach ghcr.io (for cosign), Fulcio or Rekor
 will fail the install rather than quietly proceed. Point `ARES_COSIGN_IMAGE` at an internal
-mirror of `ghcr.io/sigstore/cosign/cosign` if that is your situation. A failed verification
-prints cosign's own error, what it most likely means, and the exact command to reproduce it; see
-[When the installer cannot verify an image](#when-the-installer-cannot-verify-an-image).
+mirror of `ghcr.io/sigstore/cosign/cosign` if that is your situation, and see
+[When the installer cannot verify an image](#when-the-installer-cannot-verify-an-image) for
+reading a failed check.
 
 ### Option D: Kubernetes
 
