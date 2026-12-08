@@ -81,6 +81,7 @@ def _verify_on(
     cosign_says: str = _UNTRUSTED,
     windows_roots: str | None = _WINDOWS_ROOTS,
     windows_trusts_the_proxy: bool = True,
+    engine_stores_roots: bool = True,
 ) -> _Install:
     """Run the installer's verify_images for both images against a stub engine.
 
@@ -130,7 +131,8 @@ host_ca_dir() {{ :; }}
 engine() {{
     echo "$*" >> {shlex.quote(str(calls))}
     case "$1" in
-        pull|volume|rm) return 0 ;;
+        pull|rm) return 0 ;;
+        volume) [ "$ENGINE_STORES_ROOTS" = yes ] ;;
         image)
             [ "$3" = "$COSIGN_IMAGE" ] && return 0
             printf 'docker.io/assailai/ares-agent@{_AGENT_DIGEST}\\n'
@@ -160,6 +162,7 @@ echo "EXTRA_CA_VOLUME=$EXTRA_CA_VOLUME"
         "COSIGN_SAYS": cosign_says,
         "WINDOWS_ROOTS": windows_roots or "",
         "WINDOWS_TRUSTS_THE_PROXY": "yes" if windows_trusts_the_proxy else "no",
+        "ENGINE_STORES_ROOTS": "yes" if engine_stores_roots else "no",
     }
     done = subprocess.run([BASH, "-c", harness], capture_output=True, text=True, env=env, timeout=30)
     return _Install(
@@ -270,6 +273,22 @@ def test_wsl_without_powershell_says_so_and_fails_as_before(tmp_path: Path) -> N
     )
     assert f"ERROR cosign: {_UNTRUSTED}" in install.output
     assert not any(call.startswith(("volume", "create", "cp")) for call in install.calls)
+
+
+def test_an_engine_that_will_not_store_the_roots_is_not_retried(tmp_path: Path) -> None:
+    # given WSL behind an inspecting proxy, on an engine that refuses to create the roots volume
+    install = _verify_on(tmp_path, engine_stores_roots=False)
+
+    # then the operator hears why, cosign is not run again without the roots it was meant to get,
+    # and its own report follows
+    assert install.status == 1
+    assert (
+        "WARN This network inspects TLS, and the engine would not store the roots Windows trusts "
+        "in the ares-agent-ca volume." in install.output
+    )
+    assert len(_cosign_runs(install)) == 1
+    assert not any(call.startswith(("create", "cp")) for call in install.calls)
+    assert f"ERROR cosign: {_UNTRUSTED}" in install.output
 
 
 @pytest.mark.parametrize("script", [BOOTSTRAP, VERIFY], ids=lambda path: path.name)

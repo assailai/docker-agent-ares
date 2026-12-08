@@ -332,8 +332,8 @@ repo_of() {
 # the host's CAs. Go reads SSL_CERT_FILE and SSL_CERT_DIR; naming the file alone would REPLACE the
 # image's public roots and break the Sigstore endpoints, so always keep /etc/ssl/certs alongside.
 # Only the TLS extract on a RHEL layout, matching what the agent and updater load (ARES-2327). A
-# volume of extra roots (adopt_windows_roots) is added to the directories, never put in place of
-# /etc/ssl/certs.
+# volume of extra roots (the installer's copy of the ones Windows trusts, on WSL) is added to the
+# directories, never put in place of /etc/ssl/certs.
 cosign_ca_args() {
     local ca_dir="$1" extra_volume="$2" dirs="/etc/ssl/certs"
     if [ -n "$extra_volume" ]; then
@@ -377,7 +377,7 @@ cosign_advice() {
         *"expired"*|*"not yet valid"*)
             printf '%s' "A certificate or Sigstore record reads as expired or not yet valid, which usually means this host's clock is wrong. Correct it and re-run (on WSL, 'wsl --shutdown' from Windows resyncs it)." ;;
         *"x509:"*)
-            printf '%s' "Something on this network re-signs TLS (an inspecting proxy), and cosign does not trust its root. The installer hands over the roots a Linux host trusts, and on WSL the ones Windows trusts. Anywhere else, exempt the image registry, tuf-repo-cdn.sigstore.dev, rekor.sigstore.dev and the Ares server from inspection." ;;
+            printf '%s' "Something on this network re-signs TLS (an inspecting proxy), and cosign does not trust its root. Exempt the image registry, tuf-repo-cdn.sigstore.dev, rekor.sigstore.dev and the Ares server from inspection. On Linux, adding the proxy's root to this host's certificate store also works: cosign is given what the host trusts." ;;
         *"TOOMANYREQUESTS"*|*"toomanyrequests"*|*"429 Too Many Requests"*)
             printf '%s' "Docker Hub is rate-limiting this network's anonymous requests. The limit is per address, so a shared office address reaches it sooner. Wait, then re-run." ;;
         *"no such host"*|*"i/o timeout"*|*"connection refused"*|*"connection reset"*|*"network is unreachable"*|*"deadline exceeded"*|*"dial tcp"*)
