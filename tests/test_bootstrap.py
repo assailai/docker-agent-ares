@@ -297,6 +297,7 @@ def _start_updater(
     logs: str = "",
     is_podman: bool = False,
     uid: int = 0,
+    extra_ca_volume: str = "",
 ) -> _UpdaterRun:
     """Run start_updater then report_autoupdate_failure, against a stub container engine whose
     `run`, `inspect`, `exec` and `logs` answer as given. Exit status and output are what an
@@ -338,6 +339,8 @@ AUTOUPDATE_REASON=""
 AUTOUPDATE_ADVICE=""
 EXIT_NO_AUTOUPDATE=3
 ENGINE_PING=ping
+EXTRA_CA_MOUNT=/certs
+EXTRA_CA_VOLUME={shlex.quote(extra_ca_volume)}
 {_function("first_error_line")}
 {_function("socket_advice")}
 {_function("autoupdate_failed")}
@@ -389,6 +392,19 @@ def test_an_install_removes_what_an_interrupted_updater_handoff_left(short_tmp: 
     # then before starting one it removes the successor and the stepped-aside updater a handoff
     # runs, so neither is left idling beside the updater it starts
     assert run.argv[0] == "rm -f ares-updater-next ares-updater-old"
+
+
+@pytest.mark.parametrize("extra_ca_volume", ["ares-agent-ca", ""])
+def test_the_updater_gets_the_roots_verification_needed_and_only_then(
+    extra_ca_volume: str, short_tmp: Path
+) -> None:
+    # given an install whose verification did, or did not, need the roots Windows trusts
+    # when the installer starts the updater
+    run = _start_updater(short_tmp, extra_ca_volume=extra_ca_volume)
+
+    # then its cosign gets them for every later update exactly when the install's cosign did
+    started = next(argv for argv in run.argv if argv.startswith("run "))
+    assert ("-v ares-agent-ca:/certs:ro" in started) is bool(extra_ca_volume)
 
 
 def test_a_failed_docker_run_reports_the_engine_error_not_the_help_line(short_tmp: Path) -> None:
@@ -644,17 +660,62 @@ def test_the_installer_checks_the_same_signer_the_updater_does() -> None:
     assert issuer.group(1) == settings.cosign_issuer
 
 
-def test_the_installer_gives_cosign_the_host_cas_without_narrowing_its_trust() -> None:
-    # cosign has to reach the registry, Fulcio and Rekor through the same inspecting proxy as
-    # everything else. Go reads SSL_CERT_FILE and SSL_CERT_DIR, and naming only the host's file
-    # would REPLACE the image's public roots - which would break the Sigstore endpoints and fail
-    # every install behind a proxy, fail-closed, with a signature error that is not one.
-    script = BOOTSTRAP.read_text()
-    helper = script[script.index("cosign_ca_args() {") : script.index("# Pull an image,")]
-    assert "/host-ca:ro" in helper
-    assert "SSL_CERT_DIR=/etc/ssl/certs" in helper, "the image's own roots are dropped"
-    # and the same purpose rule the agent and updater use: only the TLS extract on RHEL
-    assert "tls-ca-bundle.pem" in helper
+_HOST_CA = "-v {ca}:/host-ca:ro"
+_ROOTS_VOLUME = "-v ares-agent-ca:/certs:ro"
+
+
+@pytest.mark.parametrize(
+    ("layout", "extra_volume", "expected"),
+    [
+        ("none", "", ""),
+        ("debian", "", f"{_HOST_CA} -e SSL_CERT_DIR=/host-ca:/etc/ssl/certs"),
+        (
+            "rhel",
+            "",
+            f"{_HOST_CA} -e SSL_CERT_FILE=/host-ca/tls-ca-bundle.pem -e SSL_CERT_DIR=/etc/ssl/certs",
+        ),
+        ("none", "ares-agent-ca", f"{_ROOTS_VOLUME} -e SSL_CERT_DIR=/certs:/etc/ssl/certs"),
+        (
+            "debian",
+            "ares-agent-ca",
+            f"{_ROOTS_VOLUME} {_HOST_CA} -e SSL_CERT_DIR=/host-ca:/certs:/etc/ssl/certs",
+        ),
+        (
+            "rhel",
+            "ares-agent-ca",
+            f"{_ROOTS_VOLUME} {_HOST_CA} -e SSL_CERT_FILE=/host-ca/tls-ca-bundle.pem "
+            "-e SSL_CERT_DIR=/certs:/etc/ssl/certs",
+        ),
+    ],
+)
+def test_cosign_is_handed_more_roots_and_never_fewer(
+    layout: str, extra_volume: str, expected: str, tmp_path: Path
+) -> None:
+    # given a host CA directory in a layout host_ca_dir finds (or none), and perhaps the volume of
+    # roots Windows trusts
+    ca_dir = tmp_path / "ca"
+    ca_dir.mkdir()
+    if layout == "rhel":
+        (ca_dir / "tls-ca-bundle.pem").touch()
+    mount = re.search(r"^EXTRA_CA_MOUNT=.*$", BOOTSTRAP.read_text(), re.M)
+    assert mount
+    harness = f"""
+set -euo pipefail
+{mount.group(0)}
+{_function("cosign_ca_args")}
+cosign_ca_args {shlex.quote(str(ca_dir) if layout != "none" else "")} {shlex.quote(extra_volume)}
+"""
+
+    # when the installer builds cosign's arguments
+    done = subprocess.run(
+        [BASH, "-c", harness], capture_output=True, text=True, check=True, timeout=30
+    )
+
+    # then every root comes on top of cosign's own. Go reads SSL_CERT_FILE and SSL_CERT_DIR as
+    # REPLACING the image's public roots, so losing /etc/ssl/certs would break the Sigstore
+    # endpoints and fail every install behind a proxy with a signature error that is not one. On
+    # RHEL only the TLS extract is taken, the purpose rule the agent and the updater apply too.
+    assert " ".join(done.stdout.split()) == expected.format(ca=ca_dir)
 
 
 # --- the standalone verifier: the compose and Kubernetes paths' half of the same job ------------
@@ -935,7 +996,11 @@ def _verify_through(
     ran.touch()
     text = script.read_text()
     constants = "\n".join(
-        re.findall(r"^(?:COSIGN_(?:IMAGE|IDENTITY|ISSUER)|ANNOTATED_SINCE)=.*$", text, flags=re.M)
+        re.findall(
+            r"^(?:COSIGN_(?:IMAGE|IDENTITY|ISSUER)|ANNOTATED_SINCE|EXTRA_CA_(?:MOUNT|VOLUME))=.*$",
+            text,
+            flags=re.M,
+        )
     )
     if script == BOOTSTRAP:
         caller = f"""{_function("verify_images", script)}
