@@ -121,7 +121,9 @@ socket, so an image substituted there is root on the host. A digest cannot be re
 Re-run it after a version bump, or point it at another release with `ARES_VERSION=X.Y.Z`. It is
 fail-closed, exactly like the bootstrap script below: a host that cannot reach ghcr.io (for
 cosign), Fulcio or Rekor fails here rather than starting a container it could not verify. Point
-`ARES_COSIGN_IMAGE` at an internal mirror if that is your situation.
+`ARES_COSIGN_IMAGE` at an internal mirror if that is your situation. When it fails it prints
+cosign's own error and what it means; see
+[When the installer cannot verify an image](#when-the-installer-cannot-verify-an-image).
 
 See [docker-compose.yml](docker-compose.yml) for the full configuration.
 
@@ -166,7 +168,9 @@ Before it starts anything, the installer cosign-verifies both images against the
 and then runs the verified **digest** rather than the tag. It fails closed: if it cannot verify,
 nothing is started. That means a host which cannot reach ghcr.io (for cosign), Fulcio or Rekor
 will fail the install rather than quietly proceed. Point `ARES_COSIGN_IMAGE` at an internal
-mirror of `ghcr.io/sigstore/cosign/cosign` if that is your situation.
+mirror of `ghcr.io/sigstore/cosign/cosign` if that is your situation. A failed verification
+prints cosign's own error, what it most likely means, and the exact command to reproduce it; see
+[When the installer cannot verify an image](#when-the-installer-cannot-verify-an-image).
 
 ### Option D: Kubernetes
 
@@ -692,6 +696,23 @@ Or let the installer do it, which is the same thing plus a clean re-enrollment:
 ```bash
 ARES_RESET=1 ARES_TOKEN=<fresh-token> bash <(curl -fsSL https://raw.githubusercontent.com/assailai/docker-agent-ares/v3.15.1/scripts/bootstrap.sh)
 ```
+
+### When the installer cannot verify an image
+
+`bootstrap.sh` and `verify-images.sh` start nothing they could not verify. Since 3.17.1 the report
+names the step that failed and quotes the engine's or cosign's own error, then says what it most
+likely means and prints the exact `cosign verify` command that ran (the verified digest and the
+`-a` annotations included), so you can re-run it by hand. Earlier releases discarded cosign's
+output and printed three possible causes.
+
+| The report says | Cause and fix |
+|-----------------|---------------|
+| `Could not pull cosign (...)` | The host cannot fetch cosign from ghcr.io. Allow it, or mirror `ghcr.io/sigstore/cosign/cosign` internally and point `ARES_COSIGN_IMAGE` at the mirror by digest. |
+| `cosign: ... x509: certificate signed by unknown authority` | A proxy is inspecting TLS and cosign does not trust its root. On Linux the installer hands cosign the host's CAs automatically; on Docker Desktop and WSL it cannot. Exempt the registry, `tuf-repo-cdn.sigstore.dev` and `rekor.sigstore.dev` from inspection, or install from a Linux host that trusts the root. |
+| `cosign: ... dial tcp`, `no such host`, `i/o timeout`, `network is unreachable` | No route out to something cosign needs. Allow outbound HTTPS to the registry (`registry-1.docker.io` for Docker Hub), `tuf-repo-cdn.sigstore.dev` and `rekor.sigstore.dev`. If the host reaches the internet only through a proxy, containers need it too (Docker: `proxies` in `~/.docker/config.json`). |
+| `cosign: ... certificate has expired or is not yet valid` | Usually the host's clock. Correct it and re-run; on WSL, `wsl --shutdown` from Windows resyncs it. |
+| `cosign: ... TOOMANYREQUESTS` | Docker Hub is rate-limiting this network's anonymous requests. Wait, then re-run. |
+| `cosign: ... no matching signatures` or `no signatures found` | cosign reached everything and the image does not carry the Ares publisher's signature for this release. Do not run it; report it to security@assailai.com. |
 
 ## Versioning
 

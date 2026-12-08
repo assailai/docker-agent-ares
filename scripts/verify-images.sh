@@ -175,8 +175,70 @@ version_lt() {
     [ "$1" != "$2" ] && [ "$(printf '%s\n%s\n' "$1" "$2" | sort -V | head -n1)" = "$1" ]
 }
 
+# bootstrap.sh's own, verbatim: verify_image reports the engine's and cosign's errors through it.
+first_error_line() {
+    # The line of an engine's output that says what went wrong. Not the last line: a failed
+    # `docker run` ends with "Run 'docker run --help' for more information", and the podman-docker
+    # shim prefixes its own banner. Not the first error-looking line either: Podman logs each pull
+    # retry as a warning before its final "Error: ...", which is the conclusive one. `|| true`
+    # because a grep that matches nothing fails the pipeline under pipefail, which would abort the
+    # install over a diagnostic.
+    local line
+    line="$(printf '%s\n' "$1" | grep -E '^(Error|[a-z]+: Error)' | tail -n 1 || true)"
+    if [ -z "$line" ]; then
+        line="$(printf '%s\n' "$1" | grep -iE 'error|denied|refused|no such|not found|unauthorized|timed out|timeout|too many requests' | grep -v -e '--help' -e 'Emulate Docker CLI' | head -n 1 || true)"
+    fi
+    if [ -z "$line" ]; then
+        line="$(printf '%s\n' "$1" | grep -v -e '--help' -e 'Emulate Docker CLI' -e '^[[:space:]]*$' | head -n 1 || true)"
+    fi
+    printf '%s' "${line:-no further detail from the engine}"
+}
+
+# What cosign's conclusive error line most likely means on this host, as one line an operator can
+# act on. This exists because the installer used to discard cosign's output and print three
+# guesses, so a customer's screenshot could not say which one had happened. The patterns are
+# cosign's own wording, captured from the pinned build against a real engine:
+#   wrong annotation or signer   "no matching signatures: missing or incorrect annotation"
+#   unsigned image               "no signatures found"
+#   no route out                 "dial tcp: lookup tuf-repo-cdn.sigstore.dev ... network is unreachable"
+#   an inspecting proxy          "x509: certificate signed by unknown authority"
+# Order matters. A signature verdict outranks anything else on the line, and an expired
+# certificate is an x509 error that a proxy is not the cause of.
+cosign_advice() {
+    case "$1" in
+        *"no matching signatures"*|*"no signatures found"*)
+            printf '%s' "cosign reached everything it needed, and this image does not carry the Ares publisher's signature for this release. Do not run it; report it to security@assailai.com." ;;
+        *"expired"*|*"not yet valid"*)
+            printf '%s' "A certificate or Sigstore record reads as expired or not yet valid, which usually means this host's clock is wrong. Correct it and re-run (on WSL, 'wsl --shutdown' from Windows resyncs it)." ;;
+        *"x509:"*)
+            printf '%s' "Something on this network re-signs TLS (an inspecting proxy), and cosign does not trust its root. A Linux host's own CAs are handed to cosign automatically; Docker Desktop and WSL hosts' are not. Exempt the image registry, tuf-repo-cdn.sigstore.dev and rekor.sigstore.dev from inspection, or install from a Linux host that trusts the proxy's root." ;;
+        *"TOOMANYREQUESTS"*|*"toomanyrequests"*|*"429 Too Many Requests"*)
+            printf '%s' "Docker Hub is rate-limiting this network's anonymous requests. The limit is per address, so a shared office address reaches it sooner. Wait, then re-run." ;;
+        *"no such host"*|*"i/o timeout"*|*"connection refused"*|*"connection reset"*|*"network is unreachable"*|*"deadline exceeded"*|*"dial tcp"*)
+            printf '%s' "This host cannot reach a service cosign needs. Allow outbound HTTPS to the image registry (registry-1.docker.io for Docker Hub), tuf-repo-cdn.sigstore.dev and rekor.sigstore.dev. If it gets out only through a proxy, containers need that proxy too (Docker: \"proxies\" in ~/.docker/config.json)." ;;
+        *)
+            printf '%s' "If that does not say why: either this host cannot reach the registry or Sigstore (a proxy, or air-gapped), or the image is not the one Assail published (report it: security@assailai.com)." ;;
+    esac
+}
+
+# The arguments, each quoted for a POSIX shell where it needs to be, so a printed command pastes
+# back as the command that ran. The reproduce line used to name the tag and none of the -a
+# annotations, which from 3.17.0 on was not the check that had failed.
+shell_words() {
+    local arg out=""
+    for arg in "$@"; do
+        case "$arg" in
+            *\'*) arg="$(printf '%q' "$arg")" ;;
+            ""|*[!A-Za-z0-9_./:=@,+-]*) arg="'$arg'" ;;
+        esac
+        out="${out:+$out }$arg"
+    done
+    printf '%s' "$out"
+}
+
 # Pull an image, check the publisher signed the exact bytes we got, and print the digest reference
-# to run instead of the tag. Returns non-zero when anything about that fails.
+# to run instead of the tag. Returns non-zero when anything about that fails, having printed (to
+# stdout, which the caller captures and re-prints) what failed and what the engine or cosign said.
 #
 # Why this exists: the installer used to hand the updater the engine socket on the strength of a
 # mutable registry tag. Whoever could write to the Docker Hub repositories - the CI's long-lived
@@ -201,8 +263,9 @@ verify_image() {
         [0-9]*.[0-9]*.[0-9]*) ;;
         *) wanted="" ;;
     esac
-    if ! "$RUNTIME" pull "$ref" >/dev/null 2>&1; then
-        error "Could not pull $ref"
+    local out=""
+    if ! out="$("$RUNTIME" pull "$ref" 2>&1)"; then
+        error "Could not pull $ref: $(first_error_line "$out")"
         return 1
     fi
     # The digest the engine actually has, so the signature is checked against the bytes that will
@@ -240,7 +303,23 @@ verify_image() {
             cosign_args+=(-a "ares.release=$wanted")
         fi
     fi
-    if ! "$RUNTIME" "${cosign_args[@]}" >/dev/null 2>&1; then
+    # cosign on its own first, so a host that cannot fetch cosign is told that, rather than handed
+    # the report of an image that failed its signature check. Pulled only when absent: it is
+    # pinned by digest, so a copy already here is the same bytes.
+    if ! "$RUNTIME" image inspect "$COSIGN_IMAGE" >/dev/null 2>&1 \
+        && ! out="$("$RUNTIME" pull "$COSIGN_IMAGE" 2>&1)"; then
+        error "Could not pull cosign ($COSIGN_IMAGE): $(first_error_line "$out")"
+        error "This host has to reach ghcr.io for it. Mirroring cosign internally? Point ARES_COSIGN_IMAGE at the mirror (by digest)."
+        return 1
+    fi
+    # cosign's own words, not a guess. Its output used to go to /dev/null, which left a failed
+    # install with three possible causes and no way to tell them apart from the report.
+    if ! out="$("$RUNTIME" "${cosign_args[@]}" 2>&1)"; then
+        local said
+        said="$(first_error_line "$out")"
+        error "cosign: $said"
+        error "$(cosign_advice "$said")"
+        error "Reproduce it with: $RUNTIME $(shell_words "${cosign_args[@]}")"
         return 1
     fi
     printf '%s' "$digest"
@@ -248,21 +327,14 @@ verify_image() {
 
 # ---- everything below is this script's own -----------------------------------------------------
 
-# The same diagnostic the installer prints, because the causes are the same ones. $2 is whatever
-# verify_image managed to say before giving up: its own `error` lines go to stdout, which the
-# command substitution that calls it captures, so without this they would be lost.
+# The same report the installer gives, because the causes are the same ones. $2 is what
+# verify_image said before giving up: which step failed, and the engine's or cosign's own error.
+# Its `error` lines go to stdout, which the command substitution that calls it captures, so
+# without this they would be lost.
 cannot_verify() {
     local ref="$1" said="${2:-}"
+    error "Could not verify $ref against the Ares publisher. Nothing has been pinned."
     [ -z "$said" ] || printf '%s\n' "$said"
-    error "Could not verify $ref against the Ares publisher."
-    error "Nothing has been pinned. This means one of:"
-    error "  * the image is not the one Assail published (report it: security@assailai.com)"
-    error "  * this host cannot reach the registry, Fulcio or Rekor (a proxy, or air-gapped)"
-    error "  * cosign could not be pulled: $COSIGN_IMAGE"
-    error "Reproduce it with: $RUNTIME run --rm $COSIGN_IMAGE verify $ref \\"
-    error "  --certificate-identity-regexp '$COSIGN_IDENTITY' \\"
-    error "  --certificate-oidc-issuer $COSIGN_ISSUER"
-    error "Mirroring cosign internally? Point ARES_COSIGN_IMAGE at it (by digest)."
     exit 1
 }
 
