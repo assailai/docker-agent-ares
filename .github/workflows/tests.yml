@@ -59,6 +59,11 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 20
     steps:
+      # git on a Windows runner checks out with CRLF, which bash in WSL cannot run. Customers get
+      # the script through curl, byte for byte, so the test must too.
+      - name: Keep LF line endings
+        run: git config --global core.autocrlf false
+
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
 
