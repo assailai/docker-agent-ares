@@ -52,6 +52,7 @@ COSIGN_IMAGE="ghcr.io/sigstore/cosign/cosign:v2"
 COSIGN_IDENTITY="^identity$"
 COSIGN_ISSUER="https://token.actions.githubusercontent.com"
 ANNOTATED_SINCE="3.17.0"
+EXTRA_CA_VOLUME=""
 error() {{ printf 'error: %s\\n' "$*" >&2; }}
 host_ca_dir() {{ printf ''; }}
 cosign_ca_args() {{ :; }}
@@ -67,6 +68,7 @@ runtime() {{
 RUNTIME=runtime
 {_function("version_lt", script)}
 {_function("repo_of", script)}
+{_function("ensure_cosign", script)}
 {_function("verify_image", script)}
 verify_image "$1" >/dev/null
 """

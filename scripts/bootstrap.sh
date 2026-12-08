@@ -32,11 +32,11 @@ set -euo pipefail
 # Fully qualified (docker.io/...): RHEL's Podman enforces short-name resolution, so a bare
 # assailai/ares-agent stops at an interactive "which registry?" prompt, and with no terminal to
 # answer it (Ansible, cloud-init, ssh with a command) the install simply fails. ARES-1725.
-IMAGE="${ARES_IMAGE:-docker.io/assailai/ares-agent:${ARES_VERSION:-3.17.0}}"
+IMAGE="${ARES_IMAGE:-docker.io/assailai/ares-agent:${ARES_VERSION:-3.17.1}}"
 # The companion updater keeps the agent on the release the dashboard marks current; it is the only
 # component that touches the Docker socket (the agent stays unprivileged). Set ARES_DISABLE_AUTOUPDATE
 # to opt out (change-control-sensitive hosts). Override the image with ARES_UPDATER_IMAGE=<full ref>.
-UPDATER_IMAGE="${ARES_UPDATER_IMAGE:-docker.io/assailai/ares-updater:${ARES_VERSION:-3.17.0}}"
+UPDATER_IMAGE="${ARES_UPDATER_IMAGE:-docker.io/assailai/ares-updater:${ARES_VERSION:-3.17.1}}"
 # cosign, to check both images before either one runs. By DIGEST, and from Sigstore rather than
 # from our own updater image: a substituted ares-updater must not be the thing that vouches for
 # itself. v3.1.4, the version Dockerfile.updater builds from source; the same digest is served from
@@ -47,6 +47,34 @@ COSIGN_IMAGE="${ARES_COSIGN_IMAGE:-ghcr.io/sigstore/cosign/cosign@sha256:0f06154
 # fails if they drift. refs/heads/main only: a tag ref is not protected (ARES-2327).
 COSIGN_IDENTITY='^https://github\.com/assailai/docker-agent-ares/\.github/workflows/docker-build\.yml@refs/heads/main$'
 COSIGN_ISSUER="https://token.actions.githubusercontent.com"
+# where extra roots are mounted: the drop-in directory the agent and the updater both read
+# (EXTRA_CA_DIR in agent/tlsconf.py and updater/tlsconf.py), and cosign through SSL_CERT_DIR.
+EXTRA_CA_MOUNT="/certs"
+# the volume holding them, set by adopt_windows_roots once a check has needed them; empty otherwise.
+EXTRA_CA_VOLUME=""
+CA_VOLUME_NAME="ares-agent-ca"
+CA_FILE_NAME="windows-roots.pem"
+# Windows PowerShell, for a WSL distro that does not put Windows' directories on its PATH.
+WINDOWS_POWERSHELL="/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe"
+# reading the store takes a second or two; past this, something is wrong and the install says so.
+WINDOWS_ROOTS_TIMEOUT=60
+# Every root Windows trusts for TLS server authentication, as PEM. A root Windows keeps for another
+# purpose only (code signing, e-mail) stays out, as the RHEL e-mail and code-signing extracts do on
+# Linux. It runs as a single line, and holds no double quote, because WSL hands each argument to
+# Windows as one quoted string.
+WINDOWS_ROOTS_PS="$(cat <<'PS'
+$serverAuth = '1.3.6.1.5.5.7.3.1';
+Get-ChildItem -Path Cert:\LocalMachine\Root, Cert:\CurrentUser\Root |
+  Where-Object { -not $_.EnhancedKeyUsageList -or $_.EnhancedKeyUsageList.ObjectId -contains $serverAuth } |
+  Sort-Object -Property Thumbprint -Unique |
+  ForEach-Object {
+    $b64 = [Convert]::ToBase64String($_.RawData);
+    '-----BEGIN CERTIFICATE-----';
+    for ($i = 0; $i -lt $b64.Length; $i += 64) { $b64.Substring($i, [Math]::Min(64, $b64.Length - $i)) };
+    '-----END CERTIFICATE-----';
+  }
+PS
+)"
 CONTAINER_NAME="ares-agent"
 UPDATER_CONTAINER_NAME="ares-updater"
 VOLUME_NAME="ares-agent-data"
@@ -303,15 +331,24 @@ repo_of() {
 # cosign has to reach the registry, Fulcio and Rekor, and on a TLS-inspecting network that means
 # the host's CAs. Go reads SSL_CERT_FILE and SSL_CERT_DIR; naming the file alone would REPLACE the
 # image's public roots and break the Sigstore endpoints, so always keep /etc/ssl/certs alongside.
-# Only the TLS extract on a RHEL layout, matching what the agent and updater load (ARES-2327).
+# Only the TLS extract on a RHEL layout, matching what the agent and updater load (ARES-2327). A
+# volume of extra roots (the installer's copy of the ones Windows trusts, on WSL) is added to the
+# directories, never put in place of /etc/ssl/certs.
 cosign_ca_args() {
-    local ca_dir="$1"
-    [ -n "$ca_dir" ] || return 0
+    local ca_dir="$1" extra_volume="$2" dirs="/etc/ssl/certs"
+    if [ -n "$extra_volume" ]; then
+        printf '%s\n' "-v" "$extra_volume:$EXTRA_CA_MOUNT:ro"
+        dirs="$EXTRA_CA_MOUNT:$dirs"
+    fi
+    if [ -z "$ca_dir" ]; then
+        [ -z "$extra_volume" ] || printf '%s\n' "-e" "SSL_CERT_DIR=$dirs"
+        return 0
+    fi
     printf '%s\n' "-v" "$ca_dir:/host-ca:ro"
     if [ -r "$ca_dir/tls-ca-bundle.pem" ]; then
-        printf '%s\n' "-e" "SSL_CERT_FILE=/host-ca/tls-ca-bundle.pem" "-e" "SSL_CERT_DIR=/etc/ssl/certs"
+        printf '%s\n' "-e" "SSL_CERT_FILE=/host-ca/tls-ca-bundle.pem" "-e" "SSL_CERT_DIR=$dirs"
     else
-        printf '%s\n' "-e" "SSL_CERT_DIR=/host-ca:/etc/ssl/certs"
+        printf '%s\n' "-e" "SSL_CERT_DIR=/host-ca:$dirs"
     fi
 }
 
@@ -325,8 +362,60 @@ version_lt() {
     [ "$1" != "$2" ] && [ "$(printf '%s\n%s\n' "$1" "$2" | sort -V | head -n1)" = "$1" ]
 }
 
+# what cosign's conclusive error line most likely means on this host, in one line an operator can
+# act on. The patterns are the pinned build's own wording, captured against a real engine:
+#   wrong annotation or signer   "no matching signatures: missing or incorrect annotation"
+#   unsigned image               "no signatures found"
+#   no route out                 "dial tcp: lookup tuf-repo-cdn.sigstore.dev ... network is unreachable"
+#   an inspecting proxy          "x509: certificate signed by unknown authority"
+# Order matters. A signature verdict outranks anything else on the line, and an expired
+# certificate is an x509 error that a proxy is not the cause of.
+cosign_advice() {
+    case "$1" in
+        *"no matching signatures"*|*"no signatures found"*)
+            printf '%s' "cosign reached everything it needed, and this image does not carry the Ares publisher's signature for this release. Do not run it; report it to security@assailai.com." ;;
+        *"expired"*|*"not yet valid"*)
+            printf '%s' "A certificate or Sigstore record reads as expired or not yet valid, which usually means this host's clock is wrong. Correct it and re-run (on WSL, 'wsl --shutdown' from Windows resyncs it)." ;;
+        *"x509:"*)
+            printf '%s' "Something on this network re-signs TLS (an inspecting proxy), and cosign does not trust its root. Exempt the image registry, tuf-repo-cdn.sigstore.dev, rekor.sigstore.dev and the Ares server from inspection. On Linux, adding the proxy's root to this host's certificate store also works: cosign is given what the host trusts." ;;
+        *"TOOMANYREQUESTS"*|*"toomanyrequests"*|*"429 Too Many Requests"*)
+            printf '%s' "Docker Hub is rate-limiting this network's anonymous requests. The limit is per address, so a shared office address reaches it sooner. Wait, then re-run." ;;
+        *"no such host"*|*"i/o timeout"*|*"connection refused"*|*"connection reset"*|*"network is unreachable"*|*"deadline exceeded"*|*"dial tcp"*)
+            printf '%s' "This host cannot reach a service cosign needs. Allow outbound HTTPS to the image registry (registry-1.docker.io for Docker Hub), tuf-repo-cdn.sigstore.dev and rekor.sigstore.dev. If it gets out only through a proxy, containers need that proxy too (Docker: \"proxies\" in ~/.docker/config.json)." ;;
+        *)
+            printf '%s' "If that does not say why: either this host cannot reach the registry or Sigstore (a proxy, or air-gapped), or the image is not the one Assail published (report it: security@assailai.com)." ;;
+    esac
+}
+
+# quote each argument for the shell where it needs it, so a printed command pastes back as the one
+# that ran: the digest, the CA mounts and the -a annotations, not a tidied-up version of them.
+shell_words() {
+    local arg out=""
+    for arg in "$@"; do
+        case "$arg" in
+            *\'*) arg="$(printf '%q' "$arg")" ;;
+            ""|*[!A-Za-z0-9_./:=@,+-]*) arg="'$arg'" ;;
+        esac
+        out="${out:+$out }$arg"
+    done
+    printf '%s' "$out"
+}
+
+# pull cosign if this host does not have it yet. It is a separate step so that a host which cannot
+# fetch cosign is told so, not handed a report about the image's signature. A copy already here
+# is the same bytes, since it is pinned by digest.
+ensure_cosign() {
+    "$RUNTIME" image inspect "$COSIGN_IMAGE" >/dev/null 2>&1 && return 0
+    local out
+    out="$("$RUNTIME" pull "$COSIGN_IMAGE" 2>&1)" && return 0
+    error "Could not pull cosign ($COSIGN_IMAGE): $(first_error_line "$out")"
+    error "This host has to reach ghcr.io for it. Mirroring cosign internally? Point ARES_COSIGN_IMAGE at the mirror (by digest)."
+    return 1
+}
+
 # Pull an image, check the publisher signed the exact bytes we got, and print the digest reference
-# to run instead of the tag. Returns non-zero when anything about that fails.
+# to run instead of the tag. Returns non-zero when anything about that fails, having printed (to
+# stdout, which the caller captures and re-prints) what failed and what the engine or cosign said.
 #
 # Why this exists: the installer used to hand the updater the engine socket on the strength of a
 # mutable registry tag. Whoever could write to the Docker Hub repositories - the CI's long-lived
@@ -351,8 +440,9 @@ verify_image() {
         [0-9]*.[0-9]*.[0-9]*) ;;
         *) wanted="" ;;
     esac
-    if ! "$RUNTIME" pull "$ref" >/dev/null 2>&1; then
-        error "Could not pull $ref"
+    local out=""
+    if ! out="$("$RUNTIME" pull "$ref" 2>&1)"; then
+        error "Could not pull $ref: $(first_error_line "$out")"
         return 1
     fi
     # The digest the engine actually has, so the signature is checked against the bytes that will
@@ -370,11 +460,8 @@ verify_image() {
     fi
     digest="${repo}@${sha}"
     ca_dir="$(host_ca_dir)"
-    local cosign_args=(run --rm)
-    if [ -n "$ca_dir" ]; then
-        local arg
-        while IFS= read -r arg; do cosign_args+=("$arg"); done < <(cosign_ca_args "$ca_dir")
-    fi
+    local cosign_args=(run --rm) arg
+    while IFS= read -r arg; do cosign_args+=("$arg"); done < <(cosign_ca_args "$ca_dir" "$EXTRA_CA_VOLUME")
     cosign_args+=("$COSIGN_IMAGE" verify "$digest"
         --certificate-identity-regexp "$COSIGN_IDENTITY"
         --certificate-oidc-issuer "$COSIGN_ISSUER")
@@ -390,10 +477,75 @@ verify_image() {
             cosign_args+=(-a "ares.release=$wanted")
         fi
     fi
-    if ! "$RUNTIME" "${cosign_args[@]}" >/dev/null 2>&1; then
+    ensure_cosign || return 1
+    # keep cosign's output: its error line is the only thing that tells a proxy from a blocked
+    # route from a bad signature.
+    if ! out="$("$RUNTIME" "${cosign_args[@]}" 2>&1)"; then
+        local said
+        said="$(first_error_line "$out")"
+        error "cosign: $said"
+        error "$(cosign_advice "$said")"
+        error "Reproduce it with: $RUNTIME $(shell_words "${cosign_args[@]}")"
         return 1
     fi
     printf '%s' "$digest"
+}
+
+# print every root Windows trusts for TLS server authentication, as PEM, through WSL's interop.
+windows_roots_pem() {
+    local shell
+    shell="$(command -v powershell.exe || command -v "$WINDOWS_POWERSHELL" || true)"
+    [ -n "$shell" ] || return 1
+    timeout "$WINDOWS_ROOTS_TIMEOUT" "$shell" -NoProfile -NonInteractive \
+        -Command "${WINDOWS_ROOTS_PS//$'\n'/ }" 2>/dev/null | tr -d '\r'
+}
+
+# On WSL, cosign and the agent reach the network through Docker Desktop's VM and trust only the
+# public roots, so an inspecting proxy fails every check even though Windows trusts its root (it
+# has to, or nothing on the machine could browse). This hands them the roots Windows trusts, which
+# is what host_ca_dir does for a Linux host, and needs nothing from the operator. It only runs
+# after a check failed on an untrusted certificate, so an install that works today runs unchanged.
+#
+# The roots go in a volume rather than a bind mount: a volume lives with the engine, so it is
+# there whenever the engine restarts the agent, while a file in the distro is only there while
+# the distro runs.
+adopt_windows_roots() {
+    local report="$1" roots pem stored=0
+    [ "$PLATFORM" = "wsl" ] || return 1
+    [ -z "$EXTRA_CA_VOLUME" ] || return 1
+    case "$report" in
+        *"signed by unknown authority"*) ;;
+        *) return 1 ;;
+    esac
+    roots="$(windows_roots_pem)" || roots=""
+    if ! grep -q -e '-----BEGIN CERTIFICATE-----' <<<"$roots"; then
+        warn "This network inspects TLS, and the root certificates Windows trusts could not be read."
+        return 1
+    fi
+    pem="$(mktemp)"
+    printf '%s\n' "$roots" > "$pem"
+    # the agent runs unprivileged, and these are public certificates
+    chmod 644 "$pem"
+    seed_ca_volume "$pem" || stored=$?
+    rm -f "$pem"
+    if [ "$stored" -ne 0 ]; then
+        warn "This network inspects TLS, and the engine would not store the roots Windows trusts in the $CA_VOLUME_NAME volume."
+        return 1
+    fi
+    EXTRA_CA_VOLUME="$CA_VOLUME_NAME"
+    info "This network inspects TLS. Checking again with the root certificates Windows trusts."
+}
+
+# copy a PEM file into the roots volume, replacing what an earlier install left there. It goes in
+# through a container that is created and never started, from the pinned cosign image, because
+# nothing else is trusted yet at this point.
+seed_ca_volume() {
+    local pem="$1" seed copied=0
+    "$RUNTIME" volume create "$CA_VOLUME_NAME" >/dev/null || return 1
+    seed="$("$RUNTIME" create -v "$CA_VOLUME_NAME:$EXTRA_CA_MOUNT" "$COSIGN_IMAGE")" || return 1
+    "$RUNTIME" cp "$pem" "$seed:$EXTRA_CA_MOUNT/$CA_FILE_NAME" >/dev/null || copied=$?
+    "$RUNTIME" rm -f "$seed" >/dev/null 2>&1 || true
+    return "$copied"
 }
 
 # Both images, before either one is started. Fail-closed: an unverified updater would be root on
@@ -406,16 +558,13 @@ verify_images() {
         if [ "$which" = "UPDATER_IMAGE" ] && [ -n "${ARES_DISABLE_AUTOUPDATE:-}" ]; then
             continue
         fi
-        if ! verified="$(verify_image "$ref")"; then
-            error "Could not verify $ref against the Ares publisher."
-            error "Nothing has been started. This means one of:"
-            error "  * the image is not the one Assail published (report it: security@assailai.com)"
-            error "  * this host cannot reach the registry, Fulcio or Rekor (a proxy, or air-gapped)"
-            error "  * cosign could not be pulled: $COSIGN_IMAGE"
-            error "Reproduce it with: $RUNTIME run --rm $COSIGN_IMAGE verify $ref \\"
-            error "  --certificate-identity-regexp '$COSIGN_IDENTITY' \\"
-            error "  --certificate-oidc-issuer $COSIGN_ISSUER"
-            error "Mirroring cosign internally? Point ARES_COSIGN_IMAGE at it (by digest)."
+        # verify_image reports on its stdout, which this captures: print what it said, or the
+        # operator never sees why. A failure on WSL behind an inspecting proxy gets one more try,
+        # with the roots Windows trusts; the report is then the second attempt's.
+        if ! verified="$(verify_image "$ref")" \
+            && ! { adopt_windows_roots "$verified" && verified="$(verify_image "$ref")"; }; then
+            error "Could not verify $ref against the Ares publisher. Nothing has been started."
+            [ -z "$verified" ] || printf '%s\n' "$verified"
             exit 1
         fi
         # run the digest, not the tag: repointing it after this check cannot change what starts.
@@ -451,6 +600,11 @@ start_container() {
     ca_dir="$(host_ca_dir)"
     if [ -n "$ca_dir" ]; then
         run_args+=(-v "$ca_dir:/host-ca:ro")
+    fi
+    # the roots Windows trusts, when verification needed them: the agent reaches Ares through the
+    # same inspecting proxy. The updater keeps this mount when it re-creates the agent.
+    if [ -n "$EXTRA_CA_VOLUME" ]; then
+        run_args+=(-v "$EXTRA_CA_VOLUME:$EXTRA_CA_MOUNT:ro")
     fi
     # Resolve whatever this host resolves, for the same reason we trust what it trusts. A container
     # gets docker's own /etc/hosts even under --network host (host networking shares the network
@@ -515,6 +669,9 @@ start_updater() {
     ca_dir="$(host_ca_dir)"
     if [ -n "$ca_dir" ]; then
         updater_args+=(-v "$ca_dir:/host-ca:ro")
+    fi
+    if [ -n "$EXTRA_CA_VOLUME" ]; then
+        updater_args+=(-v "$EXTRA_CA_VOLUME:$EXTRA_CA_MOUNT:ro")
     fi
     # A deliberate, operator-driven rollback. The updater otherwise refuses to move the agent to
     # a release older than its own, because a signed-but-old image is still a downgrade attack.

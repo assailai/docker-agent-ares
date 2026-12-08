@@ -121,7 +121,9 @@ socket, so an image substituted there is root on the host. A digest cannot be re
 Re-run it after a version bump, or point it at another release with `ARES_VERSION=X.Y.Z`. It is
 fail-closed, exactly like the bootstrap script below: a host that cannot reach ghcr.io (for
 cosign), Fulcio or Rekor fails here rather than starting a container it could not verify. Point
-`ARES_COSIGN_IMAGE` at an internal mirror if that is your situation.
+`ARES_COSIGN_IMAGE` at an internal mirror if that is your situation. If it fails, the report quotes
+cosign, and [When the installer cannot verify an image](#when-the-installer-cannot-verify-an-image)
+says what each error means.
 
 See [docker-compose.yml](docker-compose.yml) for the full configuration.
 
@@ -166,7 +168,9 @@ Before it starts anything, the installer cosign-verifies both images against the
 and then runs the verified **digest** rather than the tag. It fails closed: if it cannot verify,
 nothing is started. That means a host which cannot reach ghcr.io (for cosign), Fulcio or Rekor
 will fail the install rather than quietly proceed. Point `ARES_COSIGN_IMAGE` at an internal
-mirror of `ghcr.io/sigstore/cosign/cosign` if that is your situation.
+mirror of `ghcr.io/sigstore/cosign/cosign` if that is your situation, and see
+[When the installer cannot verify an image](#when-the-installer-cannot-verify-an-image) for
+reading a failed check.
 
 ### Option D: Kubernetes
 
@@ -392,7 +396,7 @@ hosts are reported with their ports and without a name; the port results are nev
 |------|-------------|
 | `/data` | Persistent state. Holds `agent-state.json` (the agent id and its auth token) so the agent keeps its identity across restarts. |
 | `/host-ca` | *(optional, read-only)* This host's CA directory, mounted by the install command. Lets the agent trust whatever the host trusts **for TLS server authentication**. See [TLS inspection](#tls-inspection-corporate-proxy). |
-| `/certs` | *(optional, read-only)* Drop-in for extra CA roots the host store does not have, e.g. a Kubernetes ConfigMap. Every `.crt`, `.pem`, or `.cer` inside is trusted, except bundles the host extracted for a non-TLS purpose (`email-ca-bundle.*`, `objsign-ca-bundle.*`). |
+| `/certs` | *(optional, read-only)* Drop-in for extra CA roots the host store does not have, e.g. a Kubernetes ConfigMap. Every `.crt`, `.pem`, or `.cer` inside is trusted, except bundles the host extracted for a non-TLS purpose (`email-ca-bundle.*`, `objsign-ca-bundle.*`). On WSL behind a TLS-inspecting proxy, the installer mounts the `ares-agent-ca` volume here; see [TLS inspection](#tls-inspection-corporate-proxy). |
 
 ## Network requirements
 
@@ -456,6 +460,16 @@ Both halves of the agent are covered: the control plane and the `wss://` data-pl
 live missions run over. `bash scripts/e2e_tls_inspection.sh` proves it against a real mitmproxy,
 driving a stream through the inspected tunnel to an internal host and asserting it comes back
 byte for byte.
+
+**On Windows (WSL), the installer reads the roots Windows trusts.** Docker Desktop runs the
+containers in its own VM, so there is no host directory to hand over, and the containers trust
+only the public roots while Windows trusts your inspection root. From 3.17.1, when the signature
+check fails on a certificate signed by an unknown authority, the installer reads the roots Windows
+trusts for TLS server authentication (one line of PowerShell, through WSL), stores them in the
+`ares-agent-ca` volume, and checks again. The agent and the updater then mount that volume at
+`/certs`, so they reach Ares and verify later updates through the same proxy. Nothing changes on
+a host where the first check passes, and nothing needs configuring. The agent's trust line reads
+`/certs (1 file)`. If your inspection root rotates, re-run the install command.
 
 Two cases need more than the host store:
 
@@ -692,6 +706,23 @@ Or let the installer do it, which is the same thing plus a clean re-enrollment:
 ```bash
 ARES_RESET=1 ARES_TOKEN=<fresh-token> bash <(curl -fsSL https://raw.githubusercontent.com/assailai/docker-agent-ares/v3.15.1/scripts/bootstrap.sh)
 ```
+
+### When the installer cannot verify an image
+
+`bootstrap.sh` and `verify-images.sh` start nothing they could not verify. Since 3.17.1 the report
+names the step that failed and quotes the engine's or cosign's own error, then says what it most
+likely means and prints the exact `cosign verify` command that ran (the verified digest and the
+`-a` annotations included), so you can re-run it by hand. Earlier releases discarded cosign's
+output and printed three possible causes.
+
+| The report says | Cause and fix |
+|-----------------|---------------|
+| `Could not pull cosign (...)` | The host cannot fetch cosign from ghcr.io. Allow it, or mirror `ghcr.io/sigstore/cosign/cosign` internally and point `ARES_COSIGN_IMAGE` at the mirror by digest. |
+| `cosign: ... x509: certificate signed by unknown authority` | A proxy is inspecting TLS and cosign does not trust its root. The installer hands cosign the CAs a Linux host trusts, and on WSL the ones Windows trusts (it says so and checks again), so seeing this on WSL means Windows could not be read or does not trust that root either. Exempt the registry, `tuf-repo-cdn.sigstore.dev`, `rekor.sigstore.dev` and the Ares server from inspection, or install from a Linux host that trusts the root. From Git Bash on Windows, running the installer from WSL instead is enough when Windows trusts the root. |
+| `cosign: ... dial tcp`, `no such host`, `i/o timeout`, `network is unreachable` | No route out to something cosign needs. Allow outbound HTTPS to the registry (`registry-1.docker.io` for Docker Hub), `tuf-repo-cdn.sigstore.dev` and `rekor.sigstore.dev`. If the host reaches the internet only through a proxy, containers need it too (Docker: `proxies` in `~/.docker/config.json`). |
+| `cosign: ... certificate has expired or is not yet valid` | Usually the host's clock. Correct it and re-run; on WSL, `wsl --shutdown` from Windows resyncs it. |
+| `cosign: ... TOOMANYREQUESTS` | Docker Hub is rate-limiting this network's anonymous requests. Wait, then re-run. |
+| `cosign: ... no matching signatures` or `no signatures found` | cosign reached everything and the image does not carry the Ares publisher's signature for this release. Do not run it; report it to security@assailai.com. |
 
 ## Versioning
 
