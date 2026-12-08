@@ -42,8 +42,11 @@ import sys
 path, blocks = sys.argv[1], int(sys.argv[2])
 context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
 context.load_verify_locations(cafile=path)
-loaded = len(context.get_ca_certs())
-print(f"OpenSSL loaded {loaded} of {blocks}")
+# every certificate, not get_ca_certs(): a Windows root store also holds self-signed certificates
+# that are not marked as CAs, and Windows trusts those as much as the rest
+stats = context.cert_store_stats()
+loaded = stats["x509"]
+print(f"OpenSSL loaded {loaded} of {blocks} ({stats['x509_ca']} marked as CAs)")
 if loaded != blocks:
     sys.exit("FAIL: not every certificate PowerShell printed loads")
 PY
