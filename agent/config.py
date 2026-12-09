@@ -15,9 +15,12 @@ from agent.__version__ import __version__
 
 
 class Settings(BaseSettings):
-    model_config = SettingsConfigDict(
-        env_prefix="ARES_", env_file=".env", env_file_encoding="utf-8", extra="ignore"
-    )
+    # No ``env_file``: settings come only from the environment the deployer set. It used to be
+    # ``.env``, a relative path read from the working directory the agent runs in, and a dotenv
+    # outranks defaults, so a file the agent process itself could write decided ARES_URL,
+    # ARES_INSECURE, ARES_CA_BUNDLE and the rest on every later start. /app is root-owned now
+    # too, but this does not rely on that: no dotenv is read from anywhere.
+    model_config = SettingsConfigDict(env_prefix="ARES_", extra="ignore")
 
     # One-time registration token minted in the Ares dashboard (Settings -> Agents).
     # REQUIRED: the agent exits with a clear message if it is missing.

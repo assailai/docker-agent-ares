@@ -123,4 +123,7 @@ jobs:
         type=semver,pattern={{major}}.{{minor}},value=${{ needs.tag.outputs.tag }}
         type=semver,pattern={{major}},value=${{ needs.tag.outputs.tag }}
       push: true
+      # Signed into the signature, so an installer can tell this digest is this release rather
+      # than merely something this repo once signed. See the sign step in docker-build.yml.
+      release_version: ${{ needs.tag.outputs.version }}
     secrets: inherit

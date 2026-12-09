@@ -1,0 +1,72 @@
+# Refuse a version bump while a tag for that version already exists.
+#
+# The release tag is what every documented install path names, and `v*` creation cannot be
+# restricted at the ref: GitHub will not accept the Actions app as a ruleset bypass actor, so a
+# creation rule would stop auto-tag.yml too. Anyone with push access can therefore create
+# `v<next-version>`, which the version file names, on a commit of their own. auto-tag.yml notices
+# afterwards and refuses to build the images, but by then the bump has merged and the install URLs
+# point at that tag. Nothing evaluated it before the merge; this does.
+#
+# When this fires on a legitimate tag (a release that died after tagging), re-run auto-tag.yml by
+# dispatch instead of re-merging the bump. Otherwise clearing the tag needs ruleset admin, since
+# the v* ruleset refuses deletion.
+name: Release Tag Guard
+
+# No `paths:` filter on purpose. This is meant to be a REQUIRED check, and GitHub leaves a required
+# check that a path filter skipped pending forever, which would block every PR that does not touch
+# agent/__version__.py. So it runs on every PR and exits early when that file did not change.
+on:
+  pull_request:
+
+concurrency:
+  group: release-tag-guard-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  tag-is-free:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+        with:
+          fetch-depth: 0
+
+      - name: Refuse the bump if its release tag already exists
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+          # Runs on every PR (so it can be a required check), so return early when the version file
+          # did not change in this PR rather than parsing and comparing it for nothing.
+          if git diff --quiet "${BASE_SHA}" -- agent/__version__.py; then
+            echo "agent/__version__.py is unchanged in this PR; nothing to check."
+            exit 0
+          fi
+          version="$(sed -n 's/^__version__ = "\(.*\)"/\1/p' agent/__version__.py)"
+          if [ -z "$version" ]; then
+            echo "::error::Could not parse __version__ from agent/__version__.py"
+            exit 1
+          fi
+          was="$(git show "${BASE_SHA}:agent/__version__.py" 2>/dev/null \
+            | sed -n 's/^__version__ = "\(.*\)"/\1/p' || true)"
+          if [ "$version" = "$was" ]; then
+            echo "agent/__version__.py changed but the version is still ${version}; nothing to check."
+            exit 0
+          fi
+          tag="v${version}"
+          # The remote, not the local clone: a tag pushed after this PR branched is exactly the
+          # case this guard is for, and a shallow local tag list would not have it.
+          if at="$(git ls-remote --tags --refs origin "refs/tags/${tag}" | cut -f1)" && [ -n "$at" ]; then
+            echo "::error::${tag} already exists on the remote, at ${at}, and this PR moves the"
+            echo "::error::documented install URLs onto it. A release tag must be created by"
+            echo "::error::auto-tag.yml from the reviewed commit that cut the version, never"
+            echo "::error::before it. Find out who pushed ${tag}; note that the v* ruleset refuses"
+            echo "::error::deletion, so clearing it needs ruleset admin. If this is a release that"
+            echo "::error::died after tagging, re-run auto-tag.yml by dispatch instead of merging"
+            echo "::error::this bump again."
+            exit 1
+          fi
+          echo "${tag} does not exist yet; the bump may land."

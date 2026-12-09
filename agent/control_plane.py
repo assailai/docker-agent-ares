@@ -36,6 +36,10 @@ CAPABILITIES = [
     # off, stop re-probing reachability and reuse the stored answer across restarts. ares reads its
     # absence as "this build still re-probes on its own" and says so next to the setting.
     "auto_rescan",
+    # reach a local BYOM model through the tunnel: dial only the exact model
+    # host and port ares pushes for a live hunt, re-vetted against this agent's
+    # registered networks before every dial (3.16.0, ARES-2424).
+    "llm_probe",
     # the signed Network Assessment protocol (discover + credentialed collect). The agent ships the
     # handlers for network_assessment_discover_v1 / network_assessment_collect_v1 (see
     # main._HANDLED_TASK_TYPES), and the control plane will only dispatch either task type to an agent

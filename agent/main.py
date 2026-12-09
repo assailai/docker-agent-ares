@@ -16,6 +16,7 @@ import ipaddress
 import json
 import logging
 import os
+import re
 import resource
 import secrets
 import socket
@@ -23,6 +24,7 @@ import ssl
 import sys
 import time
 from datetime import UTC, datetime
+from pathlib import Path
 from urllib.parse import urlparse
 
 import httpx
@@ -106,16 +108,37 @@ _REENROLL_AFTER_UNAUTHORIZED = 3
 # quietly instead of busy-looping, without ever exiting the process (which would hand the
 # restart cadence to Docker and risk a fast restart storm).
 _REENROLL_RETRY_SECONDS = 60
-# hosts for which a plaintext / unverified ARES_URL is acceptable (local + staging only).
-_INSECURE_OK_HOSTS = ("localhost", "127.0.0.1", "::1", "host.docker.internal")
-# production control-plane hosts that must ALWAYS verify TLS, even though they end in the
-# allowed .assailai.com suffix below. A real customer agent must never skip verification here.
-_INSECURE_DENY_HOSTS = ("ares.assailai.com",)
+# The hosts, exactly, for which a plaintext or unverified ARES_URL is acceptable. A closed list
+# of literals, matched whole, because this gate decides whether certificates are checked at all.
+# It used to be substring and suffix tests ("staging" in host, .local, .assailai.com), each of
+# which let an attacker assert "this is a dev box" with a name of their own.
+_INSECURE_OK_HOSTS = (
+    "localhost",
+    "127.0.0.1",
+    "::1",
+    "host.docker.internal",
+    "ares-api",  # the compose/k3d service name a local ares-v2 serves on
+    "staging.ares.assailai.com",  # the ares-v2 staging control plane
+    "sidewinder-staging.ares.assailai.com",  # the Sidewinder staging control plane
+    "peregrine.ares.assailai.com",
+)
+# The one pattern, anchored and fully spelled out: the per-PR preview environments, which ares-v2
+# serves at pr-<n>.preview.ares.assailai.com (one single label under the preview wildcard zone).
+# Anchored at both ends so it is that host and nothing adjacent to it, not a suffix test on
+# .assailai.com, which would cover a wildcard record somebody adds later.
+_INSECURE_OK_PATTERN = re.compile(r"^pr-\d+\.preview\.ares\.assailai\.com$")
 # The networks reachability discovery last worked out, reported on every beat and refreshed on the
 # cadence in ARES_REACH_REFRESH_SECONDS. Module state for the same reason _cadence is: the heartbeat
 # loop and the re-detection task both need it, and threading it through every call between them
 # would touch a dozen signatures to move one list.
 _reachable: dict[str, list[str]] = {"networks": []}
+# The ceiling scan tasks are held to when ARES_NETWORKS is unset: every network this agent has
+# worked out for itself since it started, seeded in ``run`` before any task can arrive.
+#
+# It only ever widens, which is what makes enforcing it safe: re-detection narrows as well as
+# widens, so holding a task to the latest answer alone would refuse a legitimate scan whenever a
+# task and a re-detect crossed.
+_scope_bound: dict[str, list[_Network]] = {"networks": []}
 # cadence the server hands back at register / heartbeat (sane defaults until then).
 _cadence = {"heartbeat": 30, "poll": 5}
 # set while the dashboard has this agent paused, as the last heartbeat reported (ARES-1700): no task
@@ -192,18 +215,18 @@ def _resolve_scan_limits() -> None:
 
 
 def _insecure_allowed(base_url: str) -> bool:
-    """ARES_INSECURE skips TLS verification, so only allow it against local, staging, or a
-    non-production ``*.assailai.com`` host. Production (``ares.assailai.com``) is always denied:
-    a customer agent must keep a verified certificate there."""
+    """Whether this URL may run without a verified certificate, or over plaintext at all.
+
+    Exact membership, so a host qualifies by being named rather than by resembling something
+    named. Production is denied by simply not being on the list.
+    """
     host = urlparse(base_url).hostname or ""
-    if host in _INSECURE_DENY_HOSTS:
-        return False
-    return (
-        host in _INSECURE_OK_HOSTS
-        or host.endswith(".local")
-        or host.endswith(".assailai.com")
-        or "staging" in host
-    )
+    return host in _INSECURE_OK_HOSTS or bool(_INSECURE_OK_PATTERN.fullmatch(host))
+
+
+def _is_plaintext(base_url: str) -> bool:
+    """Whether this control-plane URL carries no TLS at all (so the tunnel derives ``ws://``)."""
+    return (urlparse(base_url).scheme or "").lower() != "https"
 
 
 def _server_name(resp: dict) -> str | None:
@@ -508,11 +531,13 @@ async def _heartbeat_loop(state: AgentState, tunnel: TunnelManager) -> None:
             _apply_cp_assessment_keys(resp.get("assessment_signing_public_keys"), state=state)
             tunnel.sync(
                 bool(resp.get("tunnel_required")),
-                _allowed_hosts(resp.get("tunnel_allowed_hosts")),
+                allowed_hosts=_allowed_hosts(resp.get("tunnel_allowed_hosts")),
                 # The addresses an operator put in this agent's scope. Read from the same beat and
                 # parsed by the same fail-closed helper: a malformed field must cost the tunnel
                 # nothing and widen it by nothing.
-                _allowed_hosts(resp.get("scoped_hosts")),
+                scoped_hosts=_allowed_hosts(resp.get("scoped_hosts")),
+                # local BYOM model endpoints (host:port) for live hunts on this agent (ARES-2424)
+                llm_hosts=_allowed_hosts(resp.get("llm_hosts")),
             )
             _apply_operational_mode(resp.get("operational_mode"))
             if resp.get("restart_requested"):
@@ -675,36 +700,6 @@ def _warn_unparseable_networks() -> None:
     )
 
 
-def _warn_if_undetected(task_id: str, target: _Network) -> None:
-    """Say so when a task targets somewhere this agent never reported it could reach.
-
-    Advisory only, and on purpose. Without ARES_NETWORKS the scope is whatever re-detection last
-    worked out, which is reachability evidence rather than an authorization, and it narrows as well
-    as widens - enforcing it would refuse legitimate tasks whenever a task and a re-detect crossed.
-    So the scan proceeds and the operator gets the one line they need to notice drift, plus the
-    knob that turns this into a hard ceiling.
-
-    Silent when ARES_NETWORKS is set, because then the ceiling is enforced and there is no drift to
-    report; the check lives here so no caller has to remember that.
-    """
-    if settings.network_overrides():
-        return
-    detected = _reachable["networks"]
-    if not detected:
-        return  # nothing detected yet: the first task can easily beat the first probe
-    known, _ = _parse_networks(detected)
-    if _contained_by(target, known):
-        return
-    logger.warning(
-        "Scan task %s targets %s, which is outside every network this agent detected (%s). "
-        "Scanning it anyway, because auto-detected scope is evidence of reachability rather than "
-        "an authorization; set ARES_NETWORKS to make the scope a hard ceiling this agent enforces.",
-        task_id,
-        target,
-        ", ".join(detected),
-    )
-
-
 def _authorized_target(cidr: str) -> ipaddress.IPv4Network:
     """The network a scan task may actually scan, or raise ValueError saying why it may not.
 
@@ -717,8 +712,12 @@ def _authorized_target(cidr: str) -> ipaddress.IPv4Network:
     that has to include a task. Containment, not overlap: ``10.0.0.0/16`` is refused against an
     approved ``10.0.1.0/24``, since a supernet asks for everything else in it too.
 
-    Auto-detected scope is deliberately NOT a ceiling here; :func:`_warn_if_undetected` says why,
-    and warns instead.
+    WITHOUT ARES_NETWORKS the ceiling is :data:`_scope_bound`, every network this agent worked
+    out for itself. That used to be advisory (scan it, log a warning), which left a
+    default-configured agent scanning whatever the task named: a public /24, 169.254.0.0/16, a /1.
+
+    Either way the ceiling is derived here, from this box. Nothing the control plane sends widens
+    it, so loopback, link-local and public space are out of reach unless the operator put them in.
 
     An ARES_NETWORKS that parses to nothing at all is a refusal, not an absent ceiling. Dropping
     individual bad entries is a kindness; dropping the last one would quietly turn an enforced
@@ -738,9 +737,24 @@ def _authorized_target(cidr: str) -> ipaddress.IPv4Network:
             f"({', '.join(repr(value) for value in unusable)}), so this agent has no scope to "
             "hold this task to; fix the value rather than leaving the ceiling off"
         )
-    if ceiling and not _contained_by(target, ceiling):
-        allowed = ", ".join(str(net) for net in ceiling)
-        raise ValueError(f"{target} is not inside ARES_NETWORKS ({allowed})")
+    if ceiling:
+        if not _contained_by(target, ceiling):
+            allowed = ", ".join(str(net) for net in ceiling)
+            raise ValueError(f"{target} is not inside ARES_NETWORKS ({allowed})")
+        return target
+    local = _scope_bound["networks"]
+    if not local:
+        raise ValueError(
+            "this agent has worked out no network of its own yet, so it has nothing to hold this "
+            "task to; it will accept tasks once detection has run, or immediately if you set "
+            "ARES_NETWORKS"
+        )
+    if not _contained_by(target, local):
+        allowed = ", ".join(str(net) for net in local)
+        raise ValueError(
+            f"{target} is outside every network this agent detected for itself ({allowed}); set "
+            "ARES_NETWORKS on this agent if it should scan there"
+        )
     return target
 
 
@@ -854,10 +868,18 @@ async def _run_task(token: str, task: dict, *, state: AgentState | None = None) 
         return
     cidr = task.get("target_network")
     config = task.get("tool_config") or {}
-    ports = config.get("ports") or list(scan.DEFAULT_PORTS)
-    budget = config.get("timeout_seconds")
     if not cidr:
         await control_plane.task_failed(settings, token, task_id, "missing target_network")
+        return
+    # Before task_started and before the scanner: a task asking for something this agent will not
+    # do is one it never began. ports used to be forwarded verbatim, which let the task issuer
+    # set this agent's own allocation size.
+    try:
+        ports = scan.validate_ports(config.get("ports"))
+        budget = scan.validate_budget(config.get("timeout_seconds"))
+    except scan.TaskConfigError as exc:
+        logger.warning("Refused scan task %s: %s", task_id, exc)
+        await control_plane.task_failed(settings, token, task_id, reason=f"bad tool_config: {exc}")
         return
     try:
         target = _authorized_target(str(cidr))
@@ -867,7 +889,6 @@ async def _run_task(token: str, task: dict, *, state: AgentState | None = None) 
         logger.warning("Refused scan task %s: %s", task_id, exc)
         await control_plane.task_failed(settings, token, task_id, reason=f"scope refused: {exc}")
         return
-    _warn_if_undetected(task_id, target)
     # scan, log and report the normalized form, so a task naming "10.0.1.7/24" does not describe
     # itself as a host when what actually gets scanned is 10.0.1.0/24.
     cidr = str(target)
@@ -911,6 +932,10 @@ async def _run_task(token: str, task: dict, *, state: AgentState | None = None) 
 
     async def _on_identity(chunk: list[dict]) -> None:
         for item in chunk:
+            # bounded like the hit list is, and for the same reason: naming runs once per live
+            # host, so a range where everything answers accumulates one of these per address.
+            if len(identity_seen) >= scan.MAX_HITS and item["ip"] not in identity_seen:
+                continue
             identity_seen[item["ip"]] = item
         await _report(last_pct, None, chunk)
 
@@ -2687,6 +2712,73 @@ def _apply_auto_rescan(value: object, *, state: AgentState) -> None:
         )
 
 
+# Where the scan ceiling is kept across restarts. Without it, every restart reset _scope_bound to
+# the attached networks and reachability discovery took minutes to re-widen it, during which a task
+# for a routed network the agent HAD learned (and that ares still lists on agent.networks) was
+# refused with "scope refused". 3.17.0 restarts the whole fleet through auto-update, so every
+# default-scope agent would hit that window. It defends against the control plane, not against a
+# local foothold (a foothold could just ask reachability to widen the bound), so /data is fine.
+_SCOPE_BOUND_FILE = "scope-bound.json"
+
+
+def _scope_bound_path() -> Path:
+    return settings.data_dir / _SCOPE_BOUND_FILE
+
+
+def _load_scope_bound() -> None:
+    """Seed the scan ceiling from the last run's persisted value, so a restart keeps the routed
+    networks reachability discovery had already folded in. Best-effort: an absent or unreadable
+    file just means the bound starts from the attached networks, as it did before."""
+    try:
+        raw = _scope_bound_path().read_text()
+    except OSError:
+        return
+    try:
+        stored = json.loads(raw)
+    except ValueError:
+        logger.debug("ignoring an unreadable persisted scan ceiling at %s", _scope_bound_path())
+        return
+    if not isinstance(stored, list):
+        return
+    parsed, _ = _parse_networks([value for value in stored if isinstance(value, str)])
+    if parsed:
+        _scope_bound["networks"] = parsed
+        logger.info(
+            "Scan ceiling restored from the last run: %s.",
+            ", ".join(str(net) for net in parsed),
+        )
+
+
+def _persist_scope_bound() -> None:
+    """Write the current scan ceiling to /data so the next start does not begin narrower than this
+    one ended. Best-effort: a read-only or full /data costs the restart optimisation, nothing more."""
+    try:
+        _scope_bound_path().write_text(
+            json.dumps([str(net) for net in _scope_bound["networks"]])
+        )
+    except OSError as exc:
+        logger.debug("could not persist the scan ceiling to %s: %s", _scope_bound_path(), exc)
+
+
+def _widen_scope_bound(networks: list[str]) -> None:
+    """Fold locally-derived networks into the ceiling scan tasks are held to. Never narrows it."""
+    parsed, _ = _parse_networks(networks)
+    known = _scope_bound["networks"]
+    added = [net for net in parsed if not _contained_by(net, known)]
+    if not added:
+        return
+    _scope_bound["networks"] = list(
+        ipaddress.collapse_addresses(
+            net for net in known + added if isinstance(net, ipaddress.IPv4Network)
+        )
+    ) + [net for net in known + added if not isinstance(net, ipaddress.IPv4Network)]
+    logger.info(
+        "Scan ceiling widened to %s.",
+        ", ".join(str(net) for net in _scope_bound["networks"]),
+    )
+    _persist_scope_bound()
+
+
 def _apply_cp_assessment_keys(value: object, *, state: AgentState) -> None:
     """Store the control plane's assessment signing public keys, as a register/heartbeat reported.
 
@@ -2710,6 +2802,7 @@ def _publish_reachable(networks: list[str], tunnel: TunnelManager | None) -> Non
         return
     logger.info("Reachable networks: %s", ", ".join(networks) or "none")
     _reachable["networks"] = networks
+    _widen_scope_bound(networks)
     # Widen what the tunnel will dial as well as what ares will scan. Both halves are needed and
     # they are decided in different places: ares scans what it is told, the agent dials what IT
     # believes it can reach, so reporting the networks without updating this would find hosts the
@@ -3000,9 +3093,24 @@ async def run() -> int:
         return 1
     if settings.insecure and not _insecure_allowed(settings.base_url):
         logger.error(
-            "ARES_INSECURE=true skips TLS verification and is only allowed for local / staging "
-            "URLs, not %s. Refusing to start.",
+            "ARES_INSECURE=true skips TLS verification and is only allowed for the local and "
+            "staging hosts this agent names (%s), not %s. Refusing to start.",
+            ", ".join(_INSECURE_OK_HOSTS),
             settings.base_url,
+        )
+        return 1
+    # Plaintext is gated exactly as unverified TLS is: both hand the tokens and the tunnel to
+    # whoever is on the path. The scheme was never checked, so an http:// ARES_URL was accepted
+    # in silence while the stronger https:// one was refused without the flag.
+    if _is_plaintext(settings.base_url) and not (
+        settings.insecure and _insecure_allowed(settings.base_url)
+    ):
+        logger.error(
+            "ARES_URL=%s is not https, so the registration token, this agent's bearer token and "
+            "every tunnelled byte would cross the network in the clear. Plaintext is a dev-only "
+            "mode: it needs ARES_INSECURE=true and one of %s. Refusing to start.",
+            settings.base_url,
+            ", ".join(_INSECURE_OK_HOSTS),
         )
         return 1
 
@@ -3012,7 +3120,16 @@ async def run() -> int:
     # see my corporate root?" up front rather than leaving an operator to infer it from a
     # verification error.
     trust = tlsconf.build_trust(insecure=settings.insecure, ca_bundle=settings.ca_bundle)
-    logger.info("TLS trust: %s", trust.summary())
+    if _is_plaintext(settings.base_url):
+        # Not the trust summary: a plaintext deployment used to print the ordinary "verifying
+        # against N roots" line, which reads as a healthy, encrypted agent.
+        logger.warning(
+            "TLS: NONE. %s is plaintext, so nothing this agent sends to the control plane or "
+            "over the tunnel is encrypted or authenticated. Dev mode only.",
+            settings.base_url,
+        )
+    else:
+        logger.info("TLS trust: %s", trust.summary())
     # Same reasoning as the TLS line above: a pin silently not being picked up is exactly the
     # failure that wastes an afternoon, so say what we loaded before anything can depend on it.
     global _host_pins
@@ -3037,6 +3154,12 @@ async def run() -> int:
         )
     else:
         logger.info("Scanning networks (scope=%s): %s", settings.scan_scope, ", ".join(networks))
+    # In place before the first task can arrive, not after the first probe answers. The last run's
+    # ceiling is restored first, so a restart keeps the routed networks reachability discovery had
+    # already learned rather than refusing tasks for them until it re-widens (minutes later); then
+    # the attached networks are folded in. Reachability discovery widens it further later.
+    _load_scope_bound()
+    _widen_scope_bound(networks)
 
     state = await _enroll(networks)
     if state is None:
@@ -3057,6 +3180,9 @@ async def run() -> int:
             networks,
             ssl_context=trust.context,
             pins=pins,
+            # the same ceiling scan tasks are held to: without it a pushed scope entry or an
+            # exact hunt target reaches straight past an operator's pin.
+            networks_are_ceiling=bool(settings.network_overrides()),
         )
         try:
             await _serve(state, tunnel)

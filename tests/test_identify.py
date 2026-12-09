@@ -555,3 +555,129 @@ async def test_naming_stops_waiting_for_a_slow_cluster_read_at_its_allowance() -
     # giving up on it must not cancel the read itself
     assert not inventory.done()
     inventory.cancel()
+
+
+# --- a hostile peer cannot decide how long a probe takes ----------------------------------------
+#
+# A TLS teardown is a round trip the PEER has to answer, so wait_closed on a TLS transport blocks
+# until it does. A host that completes the handshake and then goes silent never does, which held
+# each probe for about 30s whatever the probe's own timeout said, and one such host stretched the
+# whole batch it was in and spent the naming allowance the hosts after it needed.
+
+
+class _NeverCloses:
+    """A writer whose peer never answers the close, with a transport that records the abort."""
+
+    def __init__(self) -> None:
+        self.closed = False
+        self.aborted = False
+        self.transport = self
+
+    def close(self) -> None:
+        self.closed = True
+
+    def abort(self) -> None:
+        self.aborted = True
+
+    async def wait_closed(self) -> None:
+        await asyncio.sleep(3600)
+
+
+@pytest.mark.asyncio
+async def test_a_peer_that_never_answers_the_close_does_not_hold_the_probe(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(identify, "_CLOSE_TIMEOUT", 0.05)
+    writer = _NeverCloses()
+
+    started = asyncio.get_running_loop().time()
+    await identify._close(writer)  # type: ignore[arg-type]
+    elapsed = asyncio.get_running_loop().time() - started
+
+    assert elapsed < 1.0
+    assert writer.closed is True
+    # the socket is not left for the peer to decide about
+    assert writer.aborted is True
+
+
+@pytest.mark.asyncio
+async def test_an_ordinary_close_is_not_aborted() -> None:
+    """The deadline must not turn every normal teardown into a reset."""
+
+    class _Polite(_NeverCloses):
+        async def wait_closed(self) -> None:
+            return None
+
+    writer = _Polite()
+    await identify._close(writer)  # type: ignore[arg-type]
+    assert writer.closed is True
+    assert writer.aborted is False
+
+
+@pytest.mark.asyncio
+async def test_a_close_that_errors_is_still_not_an_exception() -> None:
+    """A scan that found services must still report them if the teardown goes wrong."""
+
+    class _Broken(_NeverCloses):
+        async def wait_closed(self) -> None:
+            raise OSError("connection reset")
+
+    await identify._close(_Broken())  # type: ignore[arg-type]
+
+
+def test_the_per_host_ceiling_covers_the_slowest_source_and_grows_with_the_ports() -> None:
+    """The probes run concurrently, so a well-behaved host costs roughly the slowest of them.
+
+    The ceiling has to sit above that, or it would cut short the hosts it is meant to protect.
+    """
+    probe = IdentityProbe(dns_timeout=2.0, tls_timeout=3.0, http_timeout=3.0, netbios_timeout=1.0)
+    assert probe.host_allowance(0) > 3.0
+    assert probe.host_allowance(8) > probe.host_allowance(0)
+
+
+@pytest.mark.asyncio
+async def test_one_stalling_host_cannot_hold_the_batch_it_is_in(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The per-source timeouts were never the whole story: a host with many TLS and HTTP ports
+    runs many probes, and the naming allowance is only checked BETWEEN batches."""
+
+    async def _hangs(ip: str, port: int, *, timeout: float) -> None:
+        await asyncio.sleep(3600)
+
+    monkeypatch.setattr(identify, "tls_certificate", _hangs)
+    monkeypatch.setattr(identify, "http_probe", _hangs)
+    monkeypatch.setattr(identify, "_CLOSE_TIMEOUT", 0.05)
+    probe = IdentityProbe(
+        reverse_dns=False,
+        netbios=False,
+        tls_timeout=0.1,
+        http_timeout=0.1,
+        host_ceiling_slack=0.05,
+    )
+
+    started = asyncio.get_running_loop().time()
+    evidence = await asyncio.wait_for(
+        probe.run("10.0.0.1", {443: "https", 8443: "https", 8080: "http"}), timeout=5
+    )
+    elapsed = asyncio.get_running_loop().time() - started
+
+    assert elapsed < 5
+    # what the host gave is reported; it gave nothing
+    assert evidence.is_empty() is True
+
+
+@pytest.mark.asyncio
+async def test_a_host_that_answers_is_not_cut_short_by_the_ceiling(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The ceiling exists for the stalling host, so it must be invisible to every other one."""
+
+    async def _answers(ip: str, *, timeout: float) -> str:
+        return "host.customer.example"
+
+    monkeypatch.setattr(identify, "reverse_dns", _answers)
+    probe = IdentityProbe(tls=False, http=False, netbios=False)
+
+    evidence = await probe.run("10.0.0.1", {22: "ssh"})
+    assert evidence.ptr_name == "host.customer.example"

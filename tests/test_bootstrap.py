@@ -297,6 +297,7 @@ def _start_updater(
     logs: str = "",
     is_podman: bool = False,
     uid: int = 0,
+    extra_ca_volume: str = "",
 ) -> _UpdaterRun:
     """Run start_updater then report_autoupdate_failure, against a stub container engine whose
     `run`, `inspect`, `exec` and `logs` answer as given. Exit status and output are what an
@@ -338,6 +339,8 @@ AUTOUPDATE_REASON=""
 AUTOUPDATE_ADVICE=""
 EXIT_NO_AUTOUPDATE=3
 ENGINE_PING=ping
+EXTRA_CA_MOUNT=/certs
+EXTRA_CA_VOLUME={shlex.quote(extra_ca_volume)}
 {_function("first_error_line")}
 {_function("socket_advice")}
 {_function("autoupdate_failed")}
@@ -389,6 +392,19 @@ def test_an_install_removes_what_an_interrupted_updater_handoff_left(short_tmp: 
     # then before starting one it removes the successor and the stepped-aside updater a handoff
     # runs, so neither is left idling beside the updater it starts
     assert run.argv[0] == "rm -f ares-updater-next ares-updater-old"
+
+
+@pytest.mark.parametrize("extra_ca_volume", ["ares-agent-ca", ""])
+def test_the_updater_gets_the_roots_verification_needed_and_only_then(
+    extra_ca_volume: str, short_tmp: Path
+) -> None:
+    # given an install whose verification did, or did not, need the roots Windows trusts
+    # when the installer starts the updater
+    run = _start_updater(short_tmp, extra_ca_volume=extra_ca_volume)
+
+    # then its cosign gets them for every later update exactly when the install's cosign did
+    started = next(argv for argv in run.argv if argv.startswith("run "))
+    assert ("-v ares-agent-ca:/certs:ro" in started) is bool(extra_ca_volume)
 
 
 def test_a_failed_docker_run_reports_the_engine_error_not_the_help_line(short_tmp: Path) -> None:
@@ -644,17 +660,62 @@ def test_the_installer_checks_the_same_signer_the_updater_does() -> None:
     assert issuer.group(1) == settings.cosign_issuer
 
 
-def test_the_installer_gives_cosign_the_host_cas_without_narrowing_its_trust() -> None:
-    # cosign has to reach the registry, Fulcio and Rekor through the same inspecting proxy as
-    # everything else. Go reads SSL_CERT_FILE and SSL_CERT_DIR, and naming only the host's file
-    # would REPLACE the image's public roots - which would break the Sigstore endpoints and fail
-    # every install behind a proxy, fail-closed, with a signature error that is not one.
-    script = BOOTSTRAP.read_text()
-    helper = script[script.index("cosign_ca_args() {") : script.index("# Pull an image,")]
-    assert "/host-ca:ro" in helper
-    assert "SSL_CERT_DIR=/etc/ssl/certs" in helper, "the image's own roots are dropped"
-    # and the same purpose rule the agent and updater use: only the TLS extract on RHEL
-    assert "tls-ca-bundle.pem" in helper
+_HOST_CA = "-v {ca}:/host-ca:ro"
+_ROOTS_VOLUME = "-v ares-agent-ca:/certs:ro"
+
+
+@pytest.mark.parametrize(
+    ("layout", "extra_volume", "expected"),
+    [
+        ("none", "", ""),
+        ("debian", "", f"{_HOST_CA} -e SSL_CERT_DIR=/host-ca:/etc/ssl/certs"),
+        (
+            "rhel",
+            "",
+            f"{_HOST_CA} -e SSL_CERT_FILE=/host-ca/tls-ca-bundle.pem -e SSL_CERT_DIR=/etc/ssl/certs",
+        ),
+        ("none", "ares-agent-ca", f"{_ROOTS_VOLUME} -e SSL_CERT_DIR=/certs:/etc/ssl/certs"),
+        (
+            "debian",
+            "ares-agent-ca",
+            f"{_ROOTS_VOLUME} {_HOST_CA} -e SSL_CERT_DIR=/host-ca:/certs:/etc/ssl/certs",
+        ),
+        (
+            "rhel",
+            "ares-agent-ca",
+            f"{_ROOTS_VOLUME} {_HOST_CA} -e SSL_CERT_FILE=/host-ca/tls-ca-bundle.pem "
+            "-e SSL_CERT_DIR=/certs:/etc/ssl/certs",
+        ),
+    ],
+)
+def test_cosign_is_handed_more_roots_and_never_fewer(
+    layout: str, extra_volume: str, expected: str, tmp_path: Path
+) -> None:
+    # given a host CA directory in a layout host_ca_dir finds (or none), and perhaps the volume of
+    # roots Windows trusts
+    ca_dir = tmp_path / "ca"
+    ca_dir.mkdir()
+    if layout == "rhel":
+        (ca_dir / "tls-ca-bundle.pem").touch()
+    mount = re.search(r"^EXTRA_CA_MOUNT=.*$", BOOTSTRAP.read_text(), re.M)
+    assert mount
+    harness = f"""
+set -euo pipefail
+{mount.group(0)}
+{_function("cosign_ca_args")}
+cosign_ca_args {shlex.quote(str(ca_dir) if layout != "none" else "")} {shlex.quote(extra_volume)}
+"""
+
+    # when the installer builds cosign's arguments
+    done = subprocess.run(
+        [BASH, "-c", harness], capture_output=True, text=True, check=True, timeout=30
+    )
+
+    # then every root comes on top of cosign's own. Go reads SSL_CERT_FILE and SSL_CERT_DIR as
+    # REPLACING the image's public roots, so losing /etc/ssl/certs would break the Sigstore
+    # endpoints and fail every install behind a proxy with a signature error that is not one. On
+    # RHEL only the TLS extract is taken, the purpose rule the agent and the updater apply too.
+    assert " ".join(done.stdout.split()) == expected.format(ca=ca_dir)
 
 
 # --- the standalone verifier: the compose and Kubernetes paths' half of the same job ------------
@@ -671,6 +732,10 @@ _SHARED_WITH_THE_INSTALLER = [
     "host_ca_dir",
     "repo_of",
     "cosign_ca_args",
+    "first_error_line",
+    "cosign_advice",
+    "shell_words",
+    "ensure_cosign",
     "verify_image",
 ]
 
@@ -757,8 +822,8 @@ def test_the_verifier_leaves_a_manifest_alone_when_an_image_does_not_verify() ->
     # would leave a half-pinned manifest behind when the second image fails to verify - and a
     # half-pinned manifest still applies, which is the worst of both.
     assert 'tmp="$(mktemp "${file}.XXXXXX")"' in body
-    assert body.index('cat "$file" > "$tmp"') < body.index('verified="$(verify_image "$ref")"')
-    assert body.index('verified="$(verify_image "$ref")"') < body.index('cat "$tmp" > "$file"')
+    assert body.index('cat "$file" > "$tmp"') < body.index('verified="$(verify_image "$asked")"')
+    assert body.index('verified="$(verify_image "$asked")"') < body.index('cat "$tmp" > "$file"')
 
 
 def test_compose_cannot_start_an_image_that_was_never_verified() -> None:
@@ -849,3 +914,360 @@ def test_the_documented_install_verifies_before_it_starts_anything(
     assert section.index("verify-images.sh") < section.index(apply_command), (
         f"{option} starts the containers before verifying them"
     )
+
+
+# --- what a failed verification tells the operator ----------------------------------------------
+#
+# a Windows (WSL) host failed verification on 3.17.0 while the same command passed on a Mac, and
+# the report could not say why: cosign's output went to /dev/null, and bootstrap.sh dropped
+# verify_image's own lines, which go to the stdout its caller captures.
+#
+# the cosign text below is the pinned build's own output, captured against a real engine on
+# 2026-12-08 (a wrong annotation, a wrong signer, an unsigned image, `--network none`, and an empty
+# CA bundle), so these tests read what an operator's host actually produces.
+
+_AGENT_DIGEST = "sha256:" + "ab" * 32
+_AGENT_REF = "docker.io/assailai/ares-agent:3.17.0"
+
+# what the pinned cosign exits with when it reaches everything and refuses the signature (measured
+# with a wrong annotation). The scripts do not read it: any non-zero status fails the check.
+_COSIGN_REFUSED = 12
+
+
+def _cosign_said(conclusive: str, *, tuf_warning: str = "") -> str:
+    """cosign's stderr for a failed verify: an optional TUF warning (which carries "Error from
+    TUF" mid-line), the conclusive ``Error:`` line, and the line cosign repeats it in."""
+    lines: list[str] = []
+    if tuf_warning:
+        lines.append(
+            "WARNING: Could not fetch trusted_root.json from the TUF repository. "
+            f"Continuing with individual targets. Error from TUF: {tuf_warning}"
+        )
+    message = conclusive.removeprefix("Error: ")
+    lines += [conclusive, f"error during command execution: {message}"]
+    return "\n".join(lines) + "\n"
+
+
+_TUF_GET = 'Get "https://tuf-repo-cdn.sigstore.dev/13.root.json": '
+_TUF_PREFIX = (
+    "Error: setting up clients and keys: getting rekor public keys: updating local metadata and "
+    "targets: error updating to TUF remote mirror: tuf: failed to download 13.root.json: "
+)
+_X509 = (
+    f"{_TUF_PREFIX}{_TUF_GET}tls: failed to verify certificate: "
+    "x509: certificate signed by unknown authority"
+)
+_OFFLINE = (
+    f"{_TUF_PREFIX}{_TUF_GET}dial tcp: lookup tuf-repo-cdn.sigstore.dev on 192.168.65.7:53: "
+    "dial udp 192.168.65.7:53: connect: network is unreachable"
+)
+_WRONG_ANNOTATION = "Error: no matching signatures: missing or incorrect annotation"
+_WRONG_SIGNER = (
+    "Error: no matching signatures: none of the expected identities matched what was in the "
+    "certificate, got subjects [https://github.com/assailai/docker-agent-ares/.github/workflows/"
+    "docker-build.yml@refs/heads/main] with issuer https://token.actions.githubusercontent.com"
+)
+_UNSIGNED = "Error: no signatures found"
+
+
+class _Verified(NamedTuple):
+    status: int
+    output: str
+    #: the arguments the engine's `run` was handed for cosign, one per entry; empty if never run
+    ran: list[str]
+
+
+def _verify_through(
+    script: Path,
+    workdir: Path,
+    *,
+    cosign_out: str = "",
+    cosign_rc: int = 0,
+    cosign_cached: bool = True,
+    cosign_pull_out: str = "",
+    cosign_pull_rc: int = 0,
+    pull_out: str = "",
+    pull_rc: int = 0,
+) -> _Verified:
+    """Verify the 3.17.0 agent image the way ``script`` does, its caller included, against a stub
+    engine that answers as given. The caller is part of what is tested: verify_image reports on
+    its stdout, so whether an operator ever sees the report is up to the function capturing it."""
+    ran = workdir / "ran"
+    ran.touch()
+    text = script.read_text()
+    constants = "\n".join(
+        re.findall(
+            r"^(?:COSIGN_(?:IMAGE|IDENTITY|ISSUER)|ANNOTATED_SINCE|EXTRA_CA_(?:MOUNT|VOLUME))=.*$",
+            text,
+            flags=re.M,
+        )
+    )
+    if script == BOOTSTRAP:
+        caller = f"""{_function("verify_images", script)}
+verify_images
+echo "RUNNING $IMAGE"
+"""
+    else:
+        caller = f"""{_function("cannot_verify", script)}
+if ! said="$(verify_image "$IMAGE")"; then cannot_verify "$IMAGE" "$said"; fi
+echo "RUNNING $said"
+"""
+    shared = "\n".join(
+        _function(name, script)
+        for name in (
+            "version_lt",
+            "repo_of",
+            "cosign_ca_args",
+            "first_error_line",
+            "cosign_advice",
+            "shell_words",
+            "ensure_cosign",
+            "verify_image",
+        )
+    )
+    harness = f"""
+set -euo pipefail
+step() {{ :; }}
+info() {{ echo "INFO $1"; }}
+error() {{ echo "ERROR $1"; }}
+host_ca_dir() {{ :; }}
+engine() {{
+    case "$1" in
+        pull)
+            if [ "$2" = "$COSIGN_IMAGE" ]; then printf '%s' "$COSIGN_PULL_OUT"; return "$COSIGN_PULL_RC"; fi
+            printf '%s' "$PULL_OUT"; return "$PULL_RC" ;;
+        image)
+            if [ "$3" = "$COSIGN_IMAGE" ]; then [ "$COSIGN_CACHED" = yes ]; return; fi
+            printf 'assailai/ares-agent@{_AGENT_DIGEST}\\n' ;;
+        run)
+            shift
+            printf '%s\\n' "$@" > {shlex.quote(str(ran))}
+            printf '%s' "$COSIGN_OUT"; return "$COSIGN_RC" ;;
+    esac
+}}
+RUNTIME=engine
+IMAGE={_AGENT_REF}
+UPDATER_IMAGE=docker.io/assailai/ares-updater:3.17.0
+ARES_DISABLE_AUTOUPDATE=1
+{constants}
+{shared}
+{caller}
+"""
+    env = {
+        "PATH": "/usr/bin:/bin",
+        "COSIGN_OUT": cosign_out,
+        "COSIGN_RC": str(cosign_rc),
+        "COSIGN_CACHED": "yes" if cosign_cached else "no",
+        "COSIGN_PULL_OUT": cosign_pull_out,
+        "COSIGN_PULL_RC": str(cosign_pull_rc),
+        "PULL_OUT": pull_out,
+        "PULL_RC": str(pull_rc),
+    }
+    done = subprocess.run([BASH, "-c", harness], capture_output=True, text=True, env=env, timeout=30)
+    return _Verified(
+        status=done.returncode,
+        output=done.stdout + done.stderr,
+        ran=ran.read_text().splitlines(),
+    )
+
+
+def _reported(run: _Verified) -> list[str]:
+    """The lines the script reported through ``error``, without the stub's marker."""
+    return [
+        line.removeprefix("ERROR ") for line in run.output.splitlines() if line.startswith("ERROR ")
+    ]
+
+
+_BOTH_SCRIPTS = pytest.mark.parametrize("script", [BOOTSTRAP, VERIFY], ids=lambda p: p.name)
+
+
+@_BOTH_SCRIPTS
+def test_a_failed_verification_reports_cosigns_own_error_and_what_it_means(
+    script: Path, short_tmp: Path
+) -> None:
+    # given cosign behind a TLS-inspecting proxy whose root it does not trust
+    said = _cosign_said(
+        _X509, tuf_warning="tuf refresh failed: x509: certificate signed by unknown authority"
+    )
+
+    # when the installer checks the agent image
+    run = _verify_through(script=script, workdir=short_tmp, cosign_out=said, cosign_rc=1)
+
+    # then nothing starts, and the report leads with what failed, then cosign's conclusive line
+    # (not the TUF warning, which also carries "Error"), then what that line means
+    reported = _reported(run)
+    assert run.status == 1
+    assert "RUNNING" not in run.output
+    assert reported[0].startswith(f"Could not verify {_AGENT_REF} against the Ares publisher.")
+    assert reported[1] == f"cosign: {_X509}"
+    assert "inspecting proxy" in reported[2]
+
+
+@_BOTH_SCRIPTS
+def test_the_reproduce_command_is_exactly_the_check_that_failed(
+    script: Path, short_tmp: Path
+) -> None:
+    # given cosign refusing the signature
+    said = _cosign_said(_WRONG_ANNOTATION)
+
+    # when the agent image is checked
+    run = _verify_through(
+        script=script, workdir=short_tmp, cosign_out=said, cosign_rc=_COSIGN_REFUSED
+    )
+
+    # then a shell reads the printed command back as exactly what the engine was handed, digest
+    # and both annotations included
+    line = next(r for r in _reported(run) if r.startswith("Reproduce it with: "))
+    assert shlex.split(line.removeprefix("Reproduce it with: ")) == ["engine", "run", *run.ran]
+    assert f"docker.io/assailai/ares-agent@{_AGENT_DIGEST}" in run.ran
+    assert "ares.image=agent" in run.ran
+    assert "ares.release=3.17.0" in run.ran
+
+
+@_BOTH_SCRIPTS
+@pytest.mark.parametrize(
+    "conclusive", [_WRONG_ANNOTATION, _WRONG_SIGNER, _UNSIGNED], ids=["annotation", "signer", "unsigned"]
+)
+def test_a_signature_that_does_not_match_is_reported_as_one(
+    script: Path, short_tmp: Path, conclusive: str
+) -> None:
+    # given cosign that reached everything and refused the signature
+    said = _cosign_said(conclusive)
+
+    # when the agent image is checked against it
+    run = _verify_through(
+        script=script, workdir=short_tmp, cosign_out=said, cosign_rc=_COSIGN_REFUSED
+    )
+
+    # then the operator is told not to run it and to report it, never sent to debug a proxy. The
+    # signer case names a URL and a certificate, which is why the verdict is matched first.
+    advice = _reported(run)[2]
+    assert "Do not run it" in advice
+    assert "security@assailai.com" in advice
+    assert "proxy" not in advice
+
+
+@_BOTH_SCRIPTS
+def test_a_host_that_cannot_fetch_cosign_is_told_that_and_cosign_never_runs(
+    script: Path, short_tmp: Path
+) -> None:
+    # given a host with no cosign yet, and no route to ghcr.io
+    refusal = (
+        'Error response from daemon: Get "https://ghcr.io/v2/": '
+        "dial tcp: lookup ghcr.io: no such host"
+    )
+
+    # when the installer gets as far as verifying the image
+    run = _verify_through(
+        script=script,
+        workdir=short_tmp,
+        cosign_cached=False,
+        cosign_pull_out=refusal,
+        cosign_pull_rc=1,
+    )
+
+    # then the report says cosign could not be fetched, says why, names the mirror option, and
+    # does not pretend cosign had an opinion about the image
+    reported = _reported(run)
+    assert run.status == 1
+    assert run.ran == []
+    assert any(r.startswith("Could not pull cosign (") and r.endswith(refusal) for r in reported)
+    assert any("ARES_COSIGN_IMAGE" in r for r in reported)
+    assert not any(r.startswith("cosign: ") for r in reported)
+
+
+@_BOTH_SCRIPTS
+def test_an_image_that_cannot_be_pulled_says_why(script: Path, short_tmp: Path) -> None:
+    # given Docker Hub refusing the pull
+    refusal = (
+        "Error response from daemon: toomanyrequests: "
+        "You have reached your unauthenticated pull rate limit."
+    )
+
+    # when the installer pulls the agent image to verify it
+    run = _verify_through(script=script, workdir=short_tmp, pull_out=refusal, pull_rc=1)
+
+    # then the engine's reason reaches the operator, through bootstrap.sh's caller too
+    assert run.status == 1
+    assert f"Could not pull {_AGENT_REF}: {refusal}" in _reported(run)
+    assert run.ran == []
+
+
+@_BOTH_SCRIPTS
+def test_a_verified_image_says_nothing_and_the_digest_is_what_runs(
+    script: Path, short_tmp: Path
+) -> None:
+    # given cosign already on the host (a pull of it would fail, so this also proves it is not
+    # pulled again) and a signature that verifies
+    said = '[{"critical":{"type":"cosign container image signature"}}]\n'
+
+    # when the installer verifies the image
+    run = _verify_through(script=script, workdir=short_tmp, cosign_out=said, cosign_pull_rc=1)
+
+    # then there is no report, cosign's own output is not echoed, and the digest is what runs
+    assert run.status == 0, run.output
+    assert _reported(run) == []
+    assert "critical" not in run.output
+    assert f"RUNNING docker.io/assailai/ares-agent@{_AGENT_DIGEST}" in run.output
+
+
+@pytest.mark.parametrize(
+    ("conclusive", "means"),
+    [
+        (_X509, "inspecting proxy"),
+        (_OFFLINE, "cannot reach a service cosign needs"),
+        (_WRONG_ANNOTATION, "Do not run it"),
+        (_WRONG_SIGNER, "Do not run it"),
+        (_UNSIGNED, "Do not run it"),
+        # an x509 error, but a clock one: matched ahead of the proxy advice
+        (
+            "Error: Get \"https://rekor.sigstore.dev/api/v1/log\": tls: failed to verify certificate: "
+            "x509: certificate has expired or is not yet valid: current time 2026-01-01T00:00:00Z is "
+            "before 2026-11-30T00:00:00Z",
+            "clock",
+        ),
+        (
+            "Error: GET https://index.docker.io/v2/assailai/ares-agent/manifests/sha256-ab.sig: "
+            "TOOMANYREQUESTS: You have reached your unauthenticated pull rate limit",
+            "rate-limiting",
+        ),
+        ("Error: something nobody has seen before", "If that does not say why"),
+    ],
+    ids=["proxy", "offline", "annotation", "signer", "unsigned", "clock", "rate-limit", "unknown"],
+)
+def test_cosigns_error_is_read_as_the_cause_it_names(conclusive: str, means: str) -> None:
+    # given one of cosign's conclusive error lines
+    # when the installer looks up what it means
+    done = subprocess.run(
+        [BASH, "-c", f'{_function("cosign_advice")}\ncosign_advice "$1"', "_", conclusive],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+
+    # then the advice names that cause
+    assert means in done.stdout, done.stdout
+
+
+def test_a_printed_command_reads_back_as_the_arguments_it_was_given() -> None:
+    # given arguments a shell would mangle unquoted: a regexp, a quote, a space, an empty one
+    args = [
+        "run",
+        "--rm",
+        r"^https://github\.com/assailai/docker-agent-ares/\.github/workflows/x\.yml@refs/heads/main$",
+        "it's",
+        "a b",
+        "",
+        "ares.release=3.17.0",
+    ]
+
+    # when they are printed as one command line
+    done = subprocess.run(
+        [BASH, "-c", f'{_function("shell_words")}\nshell_words "$@"', "_", *args],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+
+    # then a shell splits that line back into exactly those arguments
+    assert shlex.split(done.stdout) == args

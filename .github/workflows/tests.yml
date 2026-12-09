@@ -51,3 +51,27 @@ jobs:
 
       - name: Run tests
         run: pytest -q
+
+  windows-roots:
+    # The installer reads the roots Windows trusts through WSL's interop when a network inspects
+    # TLS (adopt_windows_roots in scripts/bootstrap.sh). Only a real Windows with WSL can check
+    # that line of PowerShell, and a mistake in it fails closed on the hosts it exists for.
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      # git on a Windows runner checks out with CRLF, which bash in WSL cannot run. Customers get
+      # the script through curl, byte for byte, so the test must too.
+      - name: Keep LF line endings
+        run: git config --global core.autocrlf false
+
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+
+      - name: Set up WSL
+        uses: Vampire/setup-wsl@4c48163d9f981914dd8caa0fc335fe19cca5bff4  # v7.2.0
+        with:
+          distribution: Ubuntu-24.04
+
+      - name: Read the Windows roots the way the installer does
+        shell: wsl-bash {0}
+        run: bash scripts/e2e_windows_roots.sh

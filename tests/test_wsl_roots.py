@@ -1,0 +1,353 @@
+"""The installer on WSL behind a TLS-inspecting proxy.
+
+Docker Desktop runs cosign and the agent in its own VM, so they trust only the public roots while
+Windows trusts the proxy's. After a check fails on an untrusted certificate, the installer reads
+the roots Windows trusts, puts them in a volume, and checks once more (``adopt_windows_roots``).
+An install that does not hit that failure must run exactly as before, which is most of what is
+pinned here.
+"""
+
+from __future__ import annotations
+
+import re
+import shlex
+import shutil
+import subprocess
+from pathlib import Path
+from typing import NamedTuple
+
+import pytest
+
+from agent import tlsconf as agent_tlsconf
+from updater import tlsconf as updater_tlsconf
+
+_REPO = Path(__file__).resolve().parents[1]
+BOOTSTRAP = _REPO / "scripts" / "bootstrap.sh"
+VERIFY = _REPO / "scripts" / "verify-images.sh"
+BASH = shutil.which("bash") or "/bin/bash"
+
+_AGENT_DIGEST = "sha256:" + "a" * 64
+_UPDATER_DIGEST = "sha256:" + "b" * 64
+_VOLUME_MOUNT = "ares-agent-ca:/certs:ro"
+_UNTRUSTED = (
+    "Error: setting up clients and keys: getting rekor public keys: updating local metadata and "
+    "targets: error updating to TUF remote mirror: tuf: failed to download 13.root.json: Get "
+    '"https://tuf-repo-cdn.sigstore.dev/13.root.json": tls: failed to verify certificate: '
+    "x509: certificate signed by unknown authority"
+)
+_WRONG_SIGNATURE = "Error: no matching signatures: missing or incorrect annotation"
+# what Windows PowerShell prints through WSL: CRLF line endings
+_WINDOWS_ROOTS = (
+    "-----BEGIN CERTIFICATE-----\r\nQ09SUE9SQVRFIFJPT1Q=\r\n-----END CERTIFICATE-----\r\n"
+    "-----BEGIN CERTIFICATE-----\r\nUFVCTElDIFJPT1Q=\r\n-----END CERTIFICATE-----\r\n"
+)
+
+
+def _function(name: str, script: Path = BOOTSTRAP) -> str:
+    match = re.search(rf"^{name}\(\) \{{\n.*?^\}}\n", script.read_text(), re.S | re.M)
+    assert match, f"{script.name} no longer defines {name}"
+    return match.group(0)
+
+
+def _constants(script: Path = BOOTSTRAP) -> str:
+    """The script's own one-line values for everything the functions under test read. The
+    PowerShell heredoc is left out here; :func:`_windows_roots_script` reads it."""
+    names = r"COSIGN_(?:IMAGE|IDENTITY|ISSUER)|ANNOTATED_SINCE|EXTRA_CA_\w+|CA_\w+|WINDOWS_(?!ROOTS_PS)\w+"
+    return "\n".join(re.findall(rf"^(?:{names})=.*$", script.read_text(), flags=re.M))
+
+
+def _windows_roots_script() -> str:
+    heredoc = r"^WINDOWS_ROOTS_PS=\"\$\(cat <<'PS'\n(.*?)\nPS\n\)\"$"
+    match = re.search(heredoc, BOOTSTRAP.read_text(), re.S | re.M)
+    assert match, "bootstrap.sh no longer reads the Windows roots through WINDOWS_ROOTS_PS"
+    return match.group(1)
+
+
+class _Install(NamedTuple):
+    status: int
+    output: str
+    #: every call the engine received, one line each
+    calls: list[str]
+    #: what landed in the roots volume, or "" when nothing did
+    seeded: str
+    #: the arguments PowerShell was started with, one per line, or [] when it never was
+    powershell: list[str]
+
+
+def _verify_on(
+    workdir: Path,
+    *,
+    platform: str = "wsl",
+    cosign_says: str = _UNTRUSTED,
+    windows_roots: str | None = _WINDOWS_ROOTS,
+    windows_trusts_the_proxy: bool = True,
+    engine_stores_roots: bool = True,
+) -> _Install:
+    """Run the installer's verify_images for both images against a stub engine.
+
+    cosign fails with ``cosign_says`` unless it was handed the roots volume and Windows trusts the
+    proxy, which is what an inspecting network does. ``windows_roots`` is what PowerShell prints;
+    None means there is no PowerShell to start."""
+    calls = workdir / "calls"
+    seeded = workdir / "seeded"
+    powershell_argv = workdir / "powershell-argv"
+    for path in (calls, seeded, powershell_argv):
+        path.touch()
+    stubs = workdir / "bin"
+    stubs.mkdir()
+    (stubs / "timeout").write_text('#!/bin/sh\nshift\nexec "$@"\n')
+    if windows_roots is not None:
+        (stubs / "powershell.exe").write_text(
+            f'#!/bin/sh\nprintf \'%s\\n\' "$@" > {shlex.quote(str(powershell_argv))}\n'
+            'printf \'%s\' "$WINDOWS_ROOTS"\n'
+        )
+    for stub in stubs.iterdir():
+        stub.chmod(0o755)
+
+    functions = "\n".join(
+        _function(name)
+        for name in (
+            "version_lt",
+            "repo_of",
+            "cosign_ca_args",
+            "first_error_line",
+            "cosign_advice",
+            "shell_words",
+            "ensure_cosign",
+            "verify_image",
+            "windows_roots_pem",
+            "seed_ca_volume",
+            "adopt_windows_roots",
+            "verify_images",
+        )
+    )
+    harness = f"""
+set -euo pipefail
+step() {{ :; }}
+info() {{ echo "INFO $1"; }}
+warn() {{ echo "WARN $1"; }}
+error() {{ echo "ERROR $1"; }}
+host_ca_dir() {{ :; }}
+engine() {{
+    echo "$*" >> {shlex.quote(str(calls))}
+    case "$1" in
+        pull|rm) return 0 ;;
+        volume) [ "$ENGINE_STORES_ROOTS" = yes ] ;;
+        image)
+            [ "$3" = "$COSIGN_IMAGE" ] && return 0
+            printf 'docker.io/assailai/ares-agent@{_AGENT_DIGEST}\\n'
+            printf 'docker.io/assailai/ares-updater@{_UPDATER_DIGEST}\\n' ;;
+        create) echo seed-container ;;
+        cp) cp "$2" {shlex.quote(str(seeded))} ;;
+        run)
+            case " $* " in
+                *" {_VOLUME_MOUNT} "*) [ "$WINDOWS_TRUSTS_THE_PROXY" = yes ] && return 0 ;;
+            esac
+            printf '%s' "$COSIGN_SAYS"; return 1 ;;
+    esac
+}}
+RUNTIME=engine
+PLATFORM={platform}
+IMAGE=docker.io/assailai/ares-agent:3.17.0
+UPDATER_IMAGE=docker.io/assailai/ares-updater:3.17.0
+{_constants()}
+WINDOWS_ROOTS_PS={shlex.quote(_windows_roots_script())}
+{functions}
+verify_images
+echo "VERIFIED $IMAGE $UPDATER_IMAGE"
+echo "EXTRA_CA_VOLUME=$EXTRA_CA_VOLUME"
+"""
+    env = {
+        "PATH": f"{stubs}:/usr/bin:/bin",
+        "COSIGN_SAYS": cosign_says,
+        "WINDOWS_ROOTS": windows_roots or "",
+        "WINDOWS_TRUSTS_THE_PROXY": "yes" if windows_trusts_the_proxy else "no",
+        "ENGINE_STORES_ROOTS": "yes" if engine_stores_roots else "no",
+    }
+    done = subprocess.run([BASH, "-c", harness], capture_output=True, text=True, env=env, timeout=30)
+    return _Install(
+        status=done.returncode,
+        output=done.stdout + done.stderr,
+        calls=calls.read_text().splitlines(),
+        seeded=seeded.read_text(),
+        powershell=powershell_argv.read_text().splitlines(),
+    )
+
+
+def _cosign_runs(install: _Install) -> list[str]:
+    return [call for call in install.calls if call.startswith("run ")]
+
+
+def test_an_inspecting_proxy_on_wsl_is_answered_with_the_roots_windows_trusts(
+    tmp_path: Path,
+) -> None:
+    # given WSL behind a proxy whose root Windows trusts and cosign does not
+    # when the installer verifies both images
+    install = _verify_on(tmp_path)
+
+    # then both verify, on their digests, and nothing was asked of the operator
+    assert install.status == 0, install.output
+    assert (
+        f"VERIFIED docker.io/assailai/ares-agent@{_AGENT_DIGEST} "
+        f"docker.io/assailai/ares-updater@{_UPDATER_DIGEST}"
+    ) in install.output
+    assert (
+        "INFO This network inspects TLS. Checking again with the root certificates Windows trusts."
+        in install.output
+    )
+    assert "EXTRA_CA_VOLUME=ares-agent-ca" in install.output
+    # the roots went in without Windows' carriage returns, through a container that never ran
+    assert install.seeded == _WINDOWS_ROOTS.replace("\r", "")
+    assert "volume create ares-agent-ca" in install.calls
+    assert any(call.startswith("create -v ares-agent-ca:/certs ") for call in install.calls)
+    assert "rm -f seed-container" in install.calls
+    # one failed check, its retry, and the updater's check already carrying the roots
+    runs = _cosign_runs(install)
+    assert len(runs) == 3
+    assert _VOLUME_MOUNT not in runs[0]
+    assert all(
+        _VOLUME_MOUNT in run and "SSL_CERT_DIR=/certs:/etc/ssl/certs" in run for run in runs[1:]
+    )
+
+
+def test_the_powershell_reaches_windows_as_one_line_with_no_double_quote(tmp_path: Path) -> None:
+    # given WSL behind an inspecting proxy, when the installer reads the roots Windows trusts
+    install = _verify_on(tmp_path)
+
+    # then PowerShell is handed a single line: WSL passes each argument to Windows as one quoted
+    # string, which a newline or a double quote inside it would break
+    command = install.powershell[install.powershell.index("-Command") + 1 :]
+    assert len(command) == 1
+    assert '"' not in command[0]
+    assert "Cert:\\LocalMachine\\Root" in command[0]
+
+
+def test_the_check_is_retried_once_and_then_reports_what_cosign_said(tmp_path: Path) -> None:
+    # given WSL behind a proxy whose root Windows does not trust either
+    # when the installer verifies the agent image
+    install = _verify_on(tmp_path, windows_trusts_the_proxy=False)
+
+    # then it gives up after one retry, and the report is that retry's, roots volume and all
+    assert install.status == 1
+    runs = _cosign_runs(install)
+    assert len(runs) == 2
+    assert f"ERROR cosign: {_UNTRUSTED}" in install.output
+    reproduce = next(line for line in install.output.splitlines() if "Reproduce it with:" in line)
+    assert _VOLUME_MOUNT in reproduce
+    assert "VERIFIED" not in install.output
+
+
+@pytest.mark.parametrize("platform", ["linux", "macos", "windows"])
+def test_nothing_changes_anywhere_but_wsl(platform: str, tmp_path: Path) -> None:
+    # given the same inspecting proxy on a host that is not WSL
+    install = _verify_on(tmp_path, platform=platform)
+
+    # then Windows is never asked, nothing is stored, and the check fails exactly as it did
+    assert install.status == 1
+    assert install.powershell == []
+    assert not any(call.startswith(("volume", "create", "cp")) for call in install.calls)
+    assert len(_cosign_runs(install)) == 1
+    assert f"ERROR cosign: {_UNTRUSTED}" in install.output
+
+
+def test_a_signature_that_does_not_match_is_never_retried(tmp_path: Path) -> None:
+    # given WSL, and cosign reaching everything and refusing the signature
+    install = _verify_on(tmp_path, cosign_says=_WRONG_SIGNATURE)
+
+    # then that is the answer: different roots cannot change it, so Windows is not asked
+    assert install.status == 1
+    assert install.powershell == []
+    assert len(_cosign_runs(install)) == 1
+    assert f"ERROR cosign: {_WRONG_SIGNATURE}" in install.output
+
+
+def test_wsl_without_powershell_says_so_and_fails_as_before(tmp_path: Path) -> None:
+    # given WSL behind an inspecting proxy, with interop off so there is no PowerShell to start
+    install = _verify_on(tmp_path, windows_roots=None)
+
+    # then the operator is told the roots could not be read, followed by the usual report
+    assert install.status == 1
+    assert (
+        "WARN This network inspects TLS, and the root certificates Windows trusts could not be read."
+        in install.output
+    )
+    assert f"ERROR cosign: {_UNTRUSTED}" in install.output
+    assert not any(call.startswith(("volume", "create", "cp")) for call in install.calls)
+
+
+def test_an_engine_that_will_not_store_the_roots_is_not_retried(tmp_path: Path) -> None:
+    # given WSL behind an inspecting proxy, on an engine that refuses to create the roots volume
+    install = _verify_on(tmp_path, engine_stores_roots=False)
+
+    # then the operator hears why, cosign is not run again without the roots it was meant to get,
+    # and its own report follows
+    assert install.status == 1
+    assert (
+        "WARN This network inspects TLS, and the engine would not store the roots Windows trusts "
+        "in the ares-agent-ca volume." in install.output
+    )
+    assert len(_cosign_runs(install)) == 1
+    assert not any(call.startswith(("create", "cp")) for call in install.calls)
+    assert f"ERROR cosign: {_UNTRUSTED}" in install.output
+
+
+@pytest.mark.parametrize("script", [BOOTSTRAP, VERIFY], ids=lambda path: path.name)
+def test_the_roots_land_where_the_agent_and_the_updater_read_them(script: Path) -> None:
+    # given where the scripts mount the roots volume, and what the installer names the file in it
+    mount = re.search(r'^EXTRA_CA_MOUNT="(.+)"$', script.read_text(), re.M)
+    file_name = re.search(r'^CA_FILE_NAME="(.+)"$', BOOTSTRAP.read_text(), re.M)
+    assert mount and file_name
+
+    # then both images read that directory, and take a file with that name
+    assert mount.group(1) == str(agent_tlsconf.EXTRA_CA_DIR) == str(updater_tlsconf.EXTRA_CA_DIR)
+    assert Path(file_name.group(1)).suffix in agent_tlsconf._PEM_SUFFIXES
+    assert Path(file_name.group(1)).suffix in updater_tlsconf._PEM_SUFFIXES
+
+
+def _agent_run_args(workdir: Path, *, extra_ca_volume: str) -> list[str]:
+    """The arguments start_container hands the engine's `run` on WSL."""
+    argv = workdir / "argv"
+    harness = f"""
+set -euo pipefail
+step() {{ :; }}
+info() {{ :; }}
+error() {{ echo "ERROR $1"; }}
+host_ca_dir() {{ :; }}
+replace_existing() {{ :; }}
+engine() {{
+    [ "$1" = run ] || return 0
+    shift
+    printf '%s\\n' "$@" > {shlex.quote(str(argv))}
+}}
+RUNTIME=engine
+PLATFORM=wsl
+TOKEN=ares_agt_test
+CONTAINER_NAME=ares-agent
+VOLUME_NAME=ares-agent-data
+IMAGE=docker.io/assailai/ares-agent@{_AGENT_DIGEST}
+{_constants()}
+EXTRA_CA_VOLUME={shlex.quote(extra_ca_volume)}
+{_function("start_container")}
+start_container
+"""
+    subprocess.run(
+        [BASH, "-c", harness], check=True, env={"PATH": "/usr/bin:/bin"}, timeout=30
+    )
+    return argv.read_text().splitlines()
+
+
+def test_the_agent_gets_the_roots_its_verification_needed(tmp_path: Path) -> None:
+    # given an install whose verification adopted the roots Windows trusts
+    # when the agent is started
+    args = _agent_run_args(tmp_path, extra_ca_volume="ares-agent-ca")
+
+    # then it reaches Ares through the same proxy with them, read-only
+    assert args[args.index(_VOLUME_MOUNT) - 1] == "-v"
+
+
+def test_an_agent_whose_verification_needed_nothing_gets_nothing(tmp_path: Path) -> None:
+    # given an install whose verification passed first time, when the agent is started
+    args = _agent_run_args(tmp_path, extra_ca_volume="")
+
+    # then its arguments carry no roots volume
+    assert not any("/certs" in arg for arg in args)

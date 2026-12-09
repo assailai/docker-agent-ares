@@ -13,6 +13,7 @@ import types
 import pytest
 from websockets.exceptions import InvalidStatus
 
+from agent import tunnel
 from agent.hostpins import HostPins
 from agent.tunnel import (
     _ARES_OPEN_TIMEOUT_S,
@@ -77,6 +78,7 @@ def _client(
     networks: list[str] | None = None,
     allowed_hosts: set[str] | None = None,
     scoped_hosts: set[str] | None = None,
+    ceiling: bool = False,
 ) -> TunnelClient:
     return TunnelClient(
         "ws://x/api/v1/agent/tunnel",
@@ -85,6 +87,7 @@ def _client(
         allowed_hosts if allowed_hosts is not None else set(),
         scoped_hosts=scoped_hosts if scoped_hosts is not None else set(),
         ssl_context=None,
+        networks_are_ceiling=ceiling,
     )
 
 
@@ -359,9 +362,9 @@ def test_concurrent_opens_do_not_block_each_other(monkeypatch: pytest.MonkeyPatc
 def test_manager_sync_replaces_the_pushed_host_set_in_place() -> None:
     manager = TunnelManager("ws://x", "tok", ["10.0.0.0/24"], ssl_context=None)
     shared = manager._allowed_hosts
-    manager.sync(False, ["Bank.Internal.", "  ", "staging.acme.com"])
+    manager.sync(False, allowed_hosts=["Bank.Internal.", "  ", "staging.acme.com"])
     assert shared == {"bank.internal", "staging.acme.com"}
-    manager.sync(False, [])
+    manager.sync(False, allowed_hosts=[])
     assert shared == set()
     assert shared is manager._allowed_hosts  # the live client holds this same object
 
@@ -638,13 +641,17 @@ def test_a_pattern_approved_name_cannot_reach_special_use_space(
     """Kept as a table because this is a policy about the special-use registries, and those shift
     between Python releases: production runs 3.12 while a dev venv may be newer.
 
-    Two rules refuse these, and either is a pass: the dial guard, which holds for every approval
-    and owns loopback, link-local, metadata, unspecified and multicast ("never dials"), and the
-    pattern rule, which keeps a pattern off everything else that is not public ("not public address
-    space"). tests/test_dial_guard.py pins which rule owns which address."""
+    Three rules refuse these now, and any of them is a pass: the dial guard, which holds for every
+    approval and owns loopback, link-local, metadata, unspecified and multicast ("never dials");
+    the local-evidence rule, which keeps ULA and CGNAT (where the cloud providers park their IPv6
+    metadata endpoints) to destinations this agent has its own evidence for ("no evidence it can
+    reach"); and the pattern rule, which keeps a pattern off everything else that is not public
+    ("not public address space"). tests/test_dial_guard.py pins which rule owns which address."""
     client = _client(networks=["10.0.0.0/24"], allowed_hosts=allowed)
     _stub_resolver(client, {host: [address]})
-    with pytest.raises(Refused, match="not public address space|never dials"):
+    with pytest.raises(
+        Refused, match="not public address space|never dials|no evidence it can reach"
+    ):
         asyncio.run(client._approved_addresses(host, 443))
 
 
@@ -855,7 +862,7 @@ def test_scoped_hosts_reach_a_live_tunnel_without_a_reconnect() -> None:
     )
     shared = manager._scoped_hosts
 
-    manager.sync(False, (), ("10.20.1.50",))
+    manager.sync(False, scoped_hosts=("10.20.1.50",))
 
     assert shared is manager._scoped_hosts  # same object: a live client sees the update
     assert manager._scoped_hosts == {"10.20.1.50"}
@@ -872,3 +879,135 @@ def test_set_networks_widens_what_an_ip_literal_is_bounded_by() -> None:
     manager.set_networks(["172.23.0.0/16", "10.20.0.0/16"])
 
     assert manager._allowed_networks == ["172.23.0.0/16", "10.20.0.0/16"]
+
+
+# --- ARES_NETWORKS is a ceiling, and the tunnel is not the way round it -------------------------
+#
+# An operator who sets ARES_NETWORKS has pinned what this agent may touch. Scan tasks were held to
+# it; the tunnel was not, so a scope entry or the exact target of a run reached any address at all
+# and the pin was one API call from meaningless.
+
+
+def _pinned(**kwargs) -> TunnelClient:
+    """A client whose networks came from ARES_NETWORKS rather than from its own detection."""
+    kwargs.setdefault("networks", ["10.0.0.0/24"])
+    return _client(ceiling=True, **kwargs)
+
+
+def test_an_exactly_approved_name_outside_the_pinned_networks_is_refused() -> None:
+    client = _pinned(allowed_hosts={"target.customer.example"})
+    _stub_resolver(client, {"target.customer.example": ["203.0.113.9"]})
+
+    with pytest.raises(Refused, match="ceiling"):
+        asyncio.run(client._approved_addresses("target.customer.example", 443))
+
+
+def test_an_operator_scope_entry_outside_the_pinned_networks_is_refused() -> None:
+    """The scope list is edited in the dashboard, so it is ares' word and not this box's."""
+    client = _pinned(scoped_hosts={"jump.customer.example"})
+    _stub_resolver(client, {"jump.customer.example": ["198.51.100.4"]})
+
+    with pytest.raises(Refused, match="ceiling"):
+        asyncio.run(client._approved_addresses("jump.customer.example", 443))
+
+
+def test_a_literal_outside_the_pinned_networks_is_refused_too() -> None:
+    """The IP-literal route skips resolution, so it needs the check of its own."""
+    client = _pinned(scoped_hosts={"203.0.113.9"})
+
+    with pytest.raises(Refused, match="ceiling"):
+        asyncio.run(client._approved_addresses("203.0.113.9", 443))
+
+
+def test_inside_the_pinned_networks_still_dials() -> None:
+    """The ceiling must not cost the agent the job it was pinned to do."""
+    client = _pinned(allowed_hosts={"target.customer.example"})
+    _stub_resolver(client, {"target.customer.example": ["10.0.0.5"]})
+
+    assert asyncio.run(client._approved_addresses("target.customer.example", 443)) == ["10.0.0.5"]
+
+
+def test_a_pinned_agent_still_reaches_an_approved_public_host() -> None:
+    """ARES_NETWORKS pins which INTERNAL segments the agent may reach; it is not a block on the
+    public internet. An approved interactive-login host on a public address (Okta, Entra, a CDN)
+    stays reachable through the tunnel even while pinned: that is the ARES-2308 case the exact-name
+    rule exists for. The ceiling keeps the agent off OTHER private segments, nothing more."""
+    client = _pinned(allowed_hosts={"login.okta.example"})
+    _stub_resolver(client, {"login.okta.example": ["93.184.216.34"]})
+
+    assert asyncio.run(client._approved_addresses("login.okta.example", 443)) == ["93.184.216.34"]
+
+
+def test_without_ares_networks_an_approval_still_widens() -> None:
+    """Detected networks are evidence that moves on its own, never a decision, so they do not pin.
+
+    This is the behaviour an agent with no ARES_NETWORKS has always had and still has.
+    """
+    client = _client(networks=["10.0.0.0/24"], allowed_hosts={"target.customer.example"})
+    _stub_resolver(client, {"target.customer.example": ["203.0.113.9"]})
+
+    assert asyncio.run(client._approved_addresses("target.customer.example", 443)) == [
+        "203.0.113.9"
+    ]
+
+
+def test_a_pinned_agent_does_not_let_a_later_caller_widen_its_networks() -> None:
+    manager = TunnelManager(
+        "ws://x/api/v1/agent/tunnel",
+        "tok",
+        ["10.0.0.0/24"],
+        ssl_context=None,
+        networks_are_ceiling=True,
+    )
+    manager.set_networks(["10.0.0.0/24", "203.0.113.0/24"])
+    assert manager._allowed_networks == ["10.0.0.0/24"]
+
+
+def test_an_unpinned_agent_still_follows_its_own_redetection() -> None:
+    manager = TunnelManager(
+        "ws://x/api/v1/agent/tunnel", "tok", ["10.0.0.0/24"], ssl_context=None
+    )
+    manager.set_networks(["10.0.0.0/24", "192.168.4.0/24"])
+    assert manager._allowed_networks == ["10.0.0.0/24", "192.168.4.0/24"]
+
+
+# --- private space the metadata denylist may not have caught up with ----------------------------
+
+
+@pytest.mark.parametrize("address", ["fd00:dead:beef::1", "100.64.0.7"])
+def test_an_approved_name_in_evidence_only_space_is_refused(address: str) -> None:
+    """ULA and CGNAT are where every provider parks its metadata endpoint.
+
+    The denylist in agent.dial_guard is hand-maintained, so this is the rule that holds for the
+    endpoint a provider stands up tomorrow: ares naming the host is not this agent's evidence.
+    """
+    client = _client(networks=["10.0.0.0/24"], allowed_hosts={"target.customer.example"})
+    _stub_resolver(client, {"target.customer.example": [address]})
+
+    with pytest.raises(Refused, match="no evidence it can reach"):
+        asyncio.run(client._approved_addresses("target.customer.example", 443))
+
+
+def test_evidence_only_space_the_agent_is_registered_on_does_dial() -> None:
+    """An estate that really does run on ULA is reachable: its networks are the evidence."""
+    client = _client(
+        networks=["fd00:dead:beef::/64"], allowed_hosts={"target.customer.example"}
+    )
+    _stub_resolver(client, {"target.customer.example": ["fd00:dead:beef::1"]})
+
+    assert asyncio.run(client._approved_addresses("target.customer.example", 443)) == [
+        "fd00:dead:beef::1"
+    ]
+
+
+# --- the peer does not get to choose this agent's allocations -----------------------------------
+
+
+def test_an_incoming_message_has_a_ceiling_at_all() -> None:
+    """``max_size=None`` turned the websockets cap off, so one message could be any size.
+
+    Every message is assembled into one bytes object before this module's framing runs, so the
+    remote end chose the allocation. The ceiling is far above the protocol's real maximum frame.
+    """
+    assert tunnel._MAX_WS_MESSAGE is not None
+    assert tunnel._MAX_WS_MESSAGE > tunnel._HEADER.size + tunnel._RELAY_CHUNK

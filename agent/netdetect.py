@@ -33,6 +33,12 @@ logger = logging.getLogger("ares.agent.netdetect")
 
 # the private space, used by the (opt-in) ``rfc1918`` scope.
 _RFC1918 = ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")
+#: The only space auto-detection will ever advertise or widen into.
+#:
+#: Not ``ipaddress.is_private``, which also answers True for the documentation, benchmarking and
+#: reserved ranges and has changed between interpreter releases. A hostile DHCP answer of
+#: 203.0.113.5/24 passed that test and then widened into a routable /16 the agent would sweep.
+_PRIVATE_SPACE = tuple(ipaddress.ip_network(c) for c in _RFC1918)
 # widening scopes apply_scope understands; "host-all" and "reachable" are handled a level up (in
 # scan_targets and in agent.main respectively, the latter because it is async).
 VALID_SCOPES = ("attached", "supernet16", "rfc1918")
@@ -72,6 +78,15 @@ def _skip_iface(name: str) -> bool:
     return any(name.startswith(p) for p in _SKIP_IFACE_PREFIXES)
 
 
+def _is_internal(net: ipaddress.IPv4Network) -> bool:
+    """Whether ``net`` is wholly inside the private space this agent is allowed to scan.
+
+    Containment, not overlap: a network that merely touches 10.0.0.0/8 reaches outside it too,
+    and the point of the check is that nothing outside it is ever swept.
+    """
+    return any(net.subnet_of(allowed) for allowed in _PRIVATE_SPACE)
+
+
 def networks_from_interfaces(interfaces: list[tuple[str, str, int]]) -> list[str]:
     """Collapse ``(iface, ipv4, prefixlen)`` rows into covering RFC1918 CIDRs.
 
@@ -86,7 +101,7 @@ def networks_from_interfaces(interfaces: list[tuple[str, str, int]]) -> list[str
             net = ipaddress.ip_interface(f"{ip}/{prefix}").network
         except ValueError:
             continue
-        if net.version != 4 or not net.is_private or net.is_loopback or net.is_link_local:
+        if net.version != 4 or not _is_internal(net):
             continue
         found[str(net)] = None
     return sorted(found)
@@ -155,7 +170,7 @@ def docker_networks_from_interfaces(interfaces: list[tuple[str, str, int]]) -> l
             net = ipaddress.ip_interface(f"{ip}/{prefix}").network
         except ValueError:
             continue
-        if net.version == 4 and net.is_private and not net.is_loopback:
+        if net.version == 4 and _is_internal(net):
             found[str(net)] = None
     return sorted(found)
 
@@ -164,6 +179,8 @@ def host_all_targets(interfaces: list[tuple[str, str, int]]) -> list[str]:
     """Everything a host-networked agent can reach: the attached LANs widened to /16, the docker
     bridge subnets, and the host loopback. Pure/testable. Only meaningful when the container runs
     with host networking -- otherwise these interfaces are the container's own namespace."""
+    # Loopback is added after apply_scope, not through it: it is outside private space, which
+    # apply_scope drops, and it is the one address this scope deliberately wants.
     nets = [ipaddress.ip_network(_HOST_LOOPBACK)]
     nets += [ipaddress.ip_network(c) for c in apply_scope(networks_from_interfaces(interfaces), "supernet16")]
     nets += [ipaddress.ip_network(c) for c in docker_networks_from_interfaces(interfaces)]
@@ -190,7 +207,22 @@ def apply_scope(attached: list[str], scope: str) -> list[str]:
                 net = net.supernet(new_prefix=16)
             nets.append(net)
 
-    collapsed = ipaddress.collapse_addresses(n for n in nets if isinstance(n, ipaddress.IPv4Network))
+    # Checked again after widening, because this function is also called with a caller's own
+    # list, and so that a widening added later cannot quietly put public space in scope. What is
+    # dropped is logged, so an operator who expected to scan it can see why nothing happened.
+    kept: list[ipaddress.IPv4Network] = []
+    for net in nets:
+        if not isinstance(net, ipaddress.IPv4Network):
+            continue
+        if _is_internal(net):
+            kept.append(net)
+        else:
+            logger.warning(
+                "Dropping %s from the scan scope: it is not inside %s.",
+                net,
+                ", ".join(_RFC1918),
+            )
+    collapsed = ipaddress.collapse_addresses(kept)
     return [str(n) for n in collapsed]
 
 

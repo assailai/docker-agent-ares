@@ -62,6 +62,12 @@ _DATA = 4
 _CLOSE = 5
 _HEADER = struct.Struct(">BQ")
 _RELAY_CHUNK = 65536
+# The largest incoming WebSocket message this agent will assemble. ``max_size=None`` turned the
+# library's 1 MiB cap off, and every message is assembled into one bytes object before this
+# module's framing runs, so the remote peer chose the allocation. 4 MiB is about 64x the real
+# maximum frame (a 9-byte header plus a _RELAY_CHUNK payload); anything over it closes the
+# connection instead of being buffered, and the supervisor reconnects.
+_MAX_WS_MESSAGE = 4 * 1024 * 1024
 # How long ONE address may take to connect. A silently black-holed address consumes all of it
 # (the kernel never hears a refusal), so this is also the cost of trying a dead first record.
 _DIAL_TIMEOUT = 10.0
@@ -95,6 +101,9 @@ _RESOLVE_TIMEOUT = 15.0
 _ARES_OPEN_TIMEOUT_S = 30.0
 _RECONNECT_BACKOFF_MIN = 1.0
 _RECONNECT_BACKOFF_MAX = 30.0
+# how long the tunnel stays up after the last hunt that needs it ends. A hunt on a local model
+# dials in bursts between model calls, and closing between them would cost a reconnect per call.
+_TUNNEL_IDLE_GRACE_S = 120.0
 # Startup rehearsal of the data plane (see probe). Bounded so a network that blackholes the
 # upgrade costs one slow startup rather than hanging the agent before it comes online.
 _PROBE_TIMEOUT = 15.0
@@ -183,6 +192,26 @@ def explain_probe_failure(exc: BaseException) -> str:
 def normalize_host(host: str) -> str:
     """Comparable form of a hostname: lowercase, no trailing root dot."""
     return host.strip().rstrip(".").lower()
+
+
+def parse_llm_host(entry: str) -> tuple[str, int] | None:
+    """Parse one pushed model endpoint (``host:port``), or None when malformed.
+
+    ares pushes exactly one endpoint per local BYOM provider on a live hunt
+    (ARES-2424). A malformed entry widens nothing: it is dropped here, and the
+    registered-network rule remains the only way in.
+    """
+    host, sep, port_raw = entry.strip().rpartition(":")
+    host = host.strip("[]")
+    if not sep or not host:
+        return None
+    try:
+        port = int(port_raw)
+    except ValueError:
+        return None
+    if not (0 < port < 65536):
+        return None
+    return normalize_host(host), port
 
 
 def is_ip_literal(value: str) -> bool:
@@ -356,17 +385,26 @@ class TunnelClient:
         allowed_hosts: set[str],
         *,
         scoped_hosts: set[str] | None = None,
+        llm_hosts: set[tuple[str, int]] | None = None,
         ssl_context: ssl.SSLContext | None,
         pins: HostPins | None = None,
+        networks_are_ceiling: bool = False,
     ) -> None:
         self._url = url
         self._token = token
         self._ssl_context = ssl_context
         self._allowed = [ipaddress.ip_network(n, strict=False) for n in allowed_networks]
+        # Whether ``allowed_networks`` came from ARES_NETWORKS. When it did it is a ceiling, the
+        # same one scan tasks are held to, and nothing ares pushes reaches past it. Without this
+        # the tunnel was the one way round an operator's pin.
+        self._networks_are_ceiling = networks_are_ceiling
         self._allowed_hosts = allowed_hosts
         # Shared with the manager and mutated in place, exactly like ``allowed_hosts``: an address
         # added in the dashboard reaches a live tunnel on the next beat, without a reconnect.
         self._scoped_hosts = scoped_hosts if scoped_hosts is not None else set()
+        # exact local-model endpoints (host, port) ares pushed for live hunts, shared and
+        # mutated in place like the sets above (ARES-2424).
+        self._llm_hosts = llm_hosts if llm_hosts is not None else set()
         self._pins = pins if pins is not None else HostPins()
         self._writers: dict[int, asyncio.StreamWriter] = {}
         # One in-flight OPEN per stream id, so a slow dial no longer blocks the frames behind it:
@@ -393,6 +431,59 @@ class TunnelClient:
         """
         return normalize_host(host) in self._scoped_hosts
 
+    def _outside_operator_ceiling(self, addresses: list[str]) -> list[str]:
+        """The addresses ARES_NETWORKS forbids, or an empty list when it does not forbid any.
+
+        Always empty when no ARES_NETWORKS was set: the networks are then the agent's own
+        detection, which moves on its own and was never a decision.
+
+        The ceiling is a statement about which INTERNAL segments this agent may reach, not a block
+        on the public internet. An approval route may legitimately admit a globally routable host
+        that is nowhere near the pinned networks, an interactive-login endpoint (Okta, Entra, a CDN)
+        being the case the exact-name rule was written for (ARES-2308). So a globally routable
+        address is never "outside the ceiling": only non-public addresses the pin does not cover are
+        refused, which is exactly "keep the agent off other internal segments".
+        """
+        if not self._networks_are_ceiling:
+            return []
+        return [
+            value
+            for value in addresses
+            if not globally_routable(value) and not self._in_allowed_networks(value)
+        ]
+
+    def _unevidenced(self, addresses: list[str]) -> list[str]:
+        """Addresses this agent needs its own evidence for and does not have any.
+
+        ULA and CGNAT, where the cloud providers park the metadata endpoints
+        :mod:`agent.dial_guard` may not know about yet. See ``needs_local_evidence``.
+        """
+        return [
+            value
+            for value in addresses
+            if dial_guard.needs_local_evidence(value) and not self._in_allowed_networks(value)
+        ]
+
+    def _locally_refused(self, host: str, addresses: list[str]) -> None:
+        """Raise :class:`Refused` when this agent's own configuration forbids these addresses.
+
+        Runs on every approval route, before any of them can admit an address: both rules are
+        statements by this box, and nothing ares pushes outranks either.
+        """
+        if outside := self._outside_operator_ceiling(addresses):
+            raise Refused(
+                f"{host} resolves to {summarize_addresses(outside)}, outside the networks this "
+                f"agent is pinned to ({', '.join(str(net) for net in self._allowed)}); "
+                "ARES_NETWORKS is a ceiling, so nothing pushed from ares reaches past it"
+            )
+        if unevidenced := self._unevidenced(addresses):
+            raise Refused(
+                f"{host} resolves to {summarize_addresses(unevidenced)}, which is unique-local or "
+                "carrier-grade NAT space this agent has no evidence it can reach; that space "
+                "holds the cloud metadata endpoints, so being named in a pushed scope or by a "
+                "running assessment is not on its own enough to dial it"
+            )
+
     def _loopback_permitted(self, host: str) -> bool:
         """Whether ``host`` may be dialled although the dial guard calls it loopback.
 
@@ -406,6 +497,42 @@ class TunnelClient:
         in the scope ares pushed.
         """
         return is_ip_literal(host) and self._in_allowed_networks(host)
+
+    def _is_llm_destination(self, host: str, port: int) -> bool:
+        return (normalize_host(host), port) in self._llm_hosts
+
+    async def _llm_addresses(self, host: str, port: int) -> list[str]:
+        """Re-vet one pushed model endpoint at dial time (ARES-2424).
+
+        The push names one host on one port for one hunt; this agent still
+        decides whether that endpoint may be dialled. The dial guard runs
+        first (no loopback, link-local, metadata, multicast, however pushed),
+        then every surviving address must sit inside this agent's own
+        registered networks: a model outside them was never this agent's to
+        reach, and the push alone does not widen that. Nothing beyond the
+        exact pushed host and port is authorized by this path.
+        """
+        if is_ip_literal(host):
+            forbidden = dial_guard.forbidden_class(host)
+            if forbidden is Forbidden.LOOPBACK and self._loopback_permitted(host):
+                forbidden = None
+            if forbidden is not None:
+                raise Refused(dial_guard.literal_refusal(host, forbidden))
+            if not self._in_allowed_networks(host):
+                raise Refused(
+                    f"model endpoint {host} is outside this agent's registered networks"
+                )
+            return [str(dial_guard.canonical_address(host))]
+        vetted = dial_guard.vet(host, await self._resolve(host, port))
+        outside = [a for a in vetted.addresses if not self._in_allowed_networks(a)]
+        if outside:
+            raise Refused(
+                f"model endpoint {host} resolves to {summarize_addresses(outside)}, outside "
+                "this agent's registered networks; refusing the pushed model host"
+            )
+        if vetted.dropped:
+            self._refusals.record(host, vetted.drop_note(host))
+        return list(vetted.addresses)
 
     async def _approved_addresses(self, host: str, port: int) -> list[str]:
         """Every address that may be dialled for ``host``, in resolution order, or raise
@@ -449,12 +576,18 @@ class TunnelClient:
         taking the first record would be the same as not checking. The guard can filter a mixed
         answer instead of refusing it only because nothing it drops is ever dialled.
 
+        A pushed local-model endpoint short-circuits ALL of the above, before the first line of
+        it: :meth:`_llm_addresses` answers instead, and it is strictly tighter (no operator-scope
+        widening, registered networks only). See :meth:`_is_llm_destination`.
+
         Returning concrete addresses (not the name) is what keeps the check and the connect on the
         same destination. ALL of them are returned, in the resolver's order, so ``_open`` can try
         the next when the first is dead: a name whose first A record is black-holed, or whose AAAA
         record leads a v4-only agent nowhere, used to cost the whole dial on that one address and
         then fail, while the record that would have answered sat untried right behind it.
         """
+        if self._is_llm_destination(host, port):
+            return await self._llm_addresses(host, port)
         if is_ip_literal(host):
             forbidden = dial_guard.forbidden_class(host)
             if forbidden is Forbidden.LOOPBACK and self._loopback_permitted(host):
@@ -465,7 +598,9 @@ class TunnelClient:
                 raise Refused(
                     f"{host} is outside this agent's registered networks and is not in its scope"
                 )
-            return [str(dial_guard.canonical_address(host))]
+            canonical = str(dial_guard.canonical_address(host))
+            self._locally_refused(host, [canonical])
+            return [canonical]
         vetted = dial_guard.vet(host, await self._resolve(host, port))
         addresses = self._authorize_resolved(host, list(vetted.addresses))
         if vetted.dropped:
@@ -481,6 +616,8 @@ class TunnelClient:
         """
         if all(self._in_allowed_networks(value) for value in addresses):
             return addresses
+        # Everything below widens past the registered networks, so the local limits come first.
+        self._locally_refused(host, addresses)
         approval = host_approval(host, self._allowed_hosts)
         # a destination somebody named on purpose: an operator's standing scope entry, or the exact
         # target of this run. either may legitimately be an internal host on a private address.
@@ -521,7 +658,7 @@ class TunnelClient:
             self._url,
             additional_headers={"Authorization": f"Bearer {self._token}"},
             ssl=ssl_context,
-            max_size=None,
+            max_size=_MAX_WS_MESSAGE,
         ) as ws:
             self._ws = ws
             logger.info("tunnel connected")
@@ -694,10 +831,17 @@ class TunnelManager:
         *,
         ssl_context: ssl.SSLContext | None,
         pins: HostPins | None = None,
+        idle_seconds: float = _TUNNEL_IDLE_GRACE_S,
+        networks_are_ceiling: bool = False,
     ) -> None:
         self._url = url
         self._token = token
         self._allowed_networks = allowed_networks
+        # Passed to every client this manager builds: see TunnelClient.
+        self._networks_are_ceiling = networks_are_ceiling
+        self._idle_seconds = idle_seconds
+        self._stop_task: asyncio.Task[None] | None = None
+        self._llm_hosts: set[tuple[str, int]] = set()
         self._allowed_hosts: set[str] = set()
         # The addresses an operator put in this agent's scope in the dashboard. Held apart from
         # _allowed_hosts because they authorize differently: this set is matched exactly and holds
@@ -715,6 +859,18 @@ class TunnelManager:
         cadence measured in hours, and the alternative (re-parsing every CIDR on every dial) buys
         nothing an operator would notice.
         """
+        if self._networks_are_ceiling:
+            # _redetect_loop does not run when ARES_NETWORKS is set; refusing here as well means
+            # no later caller can quietly widen the ceiling. Nothing SHOULD call this while pinned,
+            # so a call that would actually change the list is a bug upstream, not a quiet no-op.
+            if networks != self._allowed_networks:
+                logger.warning(
+                    "ignoring an attempt to change the tunnel's pinned networks from %s to %s; "
+                    "ARES_NETWORKS is a ceiling and nothing widens it",
+                    ", ".join(self._allowed_networks) or "none",
+                    ", ".join(networks) or "none",
+                )
+            return
         if networks == self._allowed_networks:
             return
         logger.info("tunnel allowed networks: %s", ", ".join(networks) or "none")
@@ -723,8 +879,10 @@ class TunnelManager:
     def sync(
         self,
         required: bool,
+        *,
         allowed_hosts: Iterable[str] = (),
         scoped_hosts: Iterable[str] = (),
+        llm_hosts: Iterable[str] = (),
     ) -> None:
         scoped = {normalize_host(h) for h in scoped_hosts if h and h.strip()}
         if scoped != self._scoped_hosts:
@@ -743,15 +901,50 @@ class TunnelManager:
             logger.info("tunnel hostname destinations: %s", shown)
         self._allowed_hosts.clear()
         self._allowed_hosts.update(pushed)
+        llm = {parsed for raw in llm_hosts if (parsed := parse_llm_host(raw)) is not None}
+        if llm != self._llm_hosts:
+            logger.info(
+                "tunnel model endpoints: %s",
+                ", ".join(sorted(f"{h}:{p}" for h, p in llm)) or "none",
+            )
+        self._llm_hosts.clear()
+        self._llm_hosts.update(llm)
         running = self._task is not None and not self._task.done()
-        if required and not running:
-            logger.info("internal hunt active; opening data-plane tunnel")
-            self._task = asyncio.create_task(self._supervise())
-        elif not required and running:
-            logger.info("no internal hunt active; closing data-plane tunnel")
+        if required:
+            self._cancel_idle_stop()
+            if not running:
+                logger.info("internal hunt active; opening data-plane tunnel")
+                self._task = asyncio.create_task(self._supervise())
+        elif running:
+            self._schedule_idle_stop()
+
+    def _schedule_idle_stop(self) -> None:
+        """Close the tunnel after the idle grace, unless a hunt needs it again first (ARES-2424)."""
+        if self._stop_task is not None and not self._stop_task.done():
+            return
+        logger.info(
+            "no hunt active; closing data-plane tunnel in %.0fs unless needed again",
+            self._idle_seconds,
+        )
+        try:
+            self._stop_task = asyncio.create_task(self._stop_after_idle())
+        except RuntimeError:  # no running loop to wait on, so close now as before the grace
             self.stop()
 
+    def _cancel_idle_stop(self) -> None:
+        if self._stop_task is not None and not self._stop_task.done():
+            self._stop_task.cancel()
+        self._stop_task = None
+
+    async def _stop_after_idle(self) -> None:
+        await asyncio.sleep(self._idle_seconds)
+        # drop the handle before stop(), which cancels whatever _stop_task holds: otherwise
+        # this very task cancels itself on the way out and reads as cancelled, not finished.
+        self._stop_task = None
+        self.stop()
+
     def stop(self) -> None:
+        self._cancel_idle_stop()
         if self._task is not None:
             self._task.cancel()
             self._task = None
@@ -765,7 +958,9 @@ class TunnelManager:
                     self._token,
                     self._allowed_networks,
                     self._allowed_hosts,
+                    networks_are_ceiling=self._networks_are_ceiling,
                     scoped_hosts=self._scoped_hosts,
+                    llm_hosts=self._llm_hosts,
                     ssl_context=self._ssl_context,
                     pins=self._pins,
                 ).run()

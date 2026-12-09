@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import subprocess
 
 from updater.config import UpdaterSettings, repo_of
@@ -20,11 +21,45 @@ _COSIGN_TIMEOUT = 120
 # carries the certificate subject we need to diagnose a mismatch (300 chars used to clip it).
 _STDERR_LOG_CHARS = 800
 
+# The first release whose images carry the cosign annotations (ares.image / ares.release). Anything
+# older was signed before this scheme, so it has only the bare signature to check. Kept in step with
+# the annotation added in .github/workflows/docker-build.yml and required by the install scripts.
+_ANNOTATED_SINCE = (3, 17, 0)
+# a plain x.y.z release, the only shape the floor ever lets reach verify (see main._release_key).
+_RELEASE_RE = re.compile(r"^v?(\d+)\.(\d+)\.(\d+)$")
 
-def verify(image_ref: str, settings: UpdaterSettings) -> str | None:
+
+def _carries_annotations(release: str | None) -> bool:
+    """Whether an image for ``release`` is expected to carry the cosign annotations.
+
+    Only 3.17.0 and later are signed with ``ares.image`` / ``ares.release``, so requiring them on an
+    older target (a deliberate rollback below the floor) would refuse a genuinely signed image for
+    having no annotation to carry. The signer identity and issuer are still verified for those; what
+    cannot be checked below 3.17.0 is which image and which release a bare signature is for, which is
+    the known limit of the override reaching pre-annotation builds.
+    """
+    if release is None:
+        return False
+    match = _RELEASE_RE.match(release)
+    return match is not None and (int(match[1]), int(match[2]), int(match[3])) >= _ANNOTATED_SINCE
+
+
+def verify(
+    image_ref: str,
+    settings: UpdaterSettings,
+    *,
+    role: str | None = None,
+    release: str | None = None,
+) -> str | None:
     """The pinned digest ref (``repo@sha256:...``) to apply, or None if the image is not
     acceptable. Pinning to the digest cosign verified closes the verify-then-pull TOCTOU. In
-    dev (signature verification off) the tag is returned unpinned."""
+    dev (signature verification off) the tag is returned unpinned.
+
+    ``role`` (``agent`` / ``updater``) and ``release`` (the target x.y.z) are the cosign annotations
+    the signature must carry, so a repointed tag handing over an older signed digest, or the OTHER
+    image's digest, fails here rather than being pinned and started. They are required only for
+    3.17.0 and later, which is the first release that carries them (see :func:`_carries_annotations`).
+    """
     if not settings.require_signature:
         logger.warning(
             "Signature verification is DISABLED (dev only); applying %s unverified.", image_ref
@@ -47,6 +82,12 @@ def verify(image_ref: str, settings: UpdaterSettings) -> str | None:
             image_ref,
         )
         return None
+
+    # Bind the signature to which image this is and which release it claims, so a genuine signature
+    # over the wrong bytes no longer satisfies the check. Required from 3.17.0 up; a pre-3.17.0
+    # rollback target (only reachable with ARES_UPDATE_ALLOW_DOWNGRADE) has only the bare signature.
+    if role is not None and _carries_annotations(release):
+        cmd += ["-a", f"ares.image={role}", "-a", f"ares.release={release}"]
 
     try:
         result = subprocess.run(
