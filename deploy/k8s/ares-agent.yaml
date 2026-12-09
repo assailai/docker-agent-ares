@@ -114,11 +114,18 @@ spec:
           # raise the runtime's default nofile hard limit on the node.
           # The image already keeps /app root-owned; this takes the rest of the layer with it.
           # /data is the PVC and /tmp the emptyDir below.
+          # NET_RAW is for the OPT-IN agent-origin packet capture (ARES_ASSESSMENT_PCAP, off by
+          # default; see agent/pcap_capture.py). Every other capability is dropped and the agent
+          # stays non-root, so this is the default posture plus exactly the one capability tcpdump
+          # needs when capture is on. The capture file is a tempfile, so it lands on the /tmp
+          # emptyDir, not the read-only root.
           securityContext:
             readOnlyRootFilesystem: true
+            runAsNonRoot: true
             allowPrivilegeEscalation: false
             capabilities:
               drop: ["ALL"]
+              add: ["NET_RAW"]
           volumeMounts:
             - name: data
               mountPath: /data
