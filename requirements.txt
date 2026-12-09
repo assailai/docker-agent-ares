@@ -70,7 +70,7 @@ minio==7.2.20
 # DNS resolver for the mail-domain posture tier (mail.spf.not_enforced / mail.dmarc.not_enforced):
 # resolves the mail host's own domain's SPF / DMARC TXT records (unauthenticated, no credential).
 # Deliberately dnspython, PURE-PYTHON, so the Alpine image needs no C build.
-dnspython==2.7.0
+dnspython==2.9.2
 
 # WinRM client for the credentialed WINDOWS host collect tier (agent/collectors/windows_host.py): a
 # read-only WinRM session (fixed PowerShell / registry / WMI reads, never arbitrary input) to a
