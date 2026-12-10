@@ -231,6 +231,26 @@ def test_the_release_build_exports_no_cache_either() -> None:
             assert "inputs.push" in cache_to, f"'{step.get('name')}' exports {cache_to!r} always"
 
 
+def test_the_cache_gate_does_not_hinge_on_an_empty_string() -> None:
+    # `a && b || c` hands back c whenever b is falsy, and an empty string is falsy. So
+    # `inputs.push && '' || <cache>` yields the cache on a release, the exact run it was written
+    # to keep away from one. Put the cache on the branch taken when this is NOT a push and the
+    # expression reads the same and is right whichever way that operator is defined.
+    for step in _build_steps():
+        with_ = step.get("with") or {}
+        for key in ("cache-from", "cache-to"):
+            expression = str(with_.get(key, ""))
+            if not expression:
+                continue
+            assert "inputs.push && ''" not in expression, (
+                f"'{step.get('name')}' gates {key} on an empty string, so a release imports or "
+                f"exports the cache after all: {expression!r}"
+            )
+            assert "!inputs.push &&" in expression, (
+                f"'{step.get('name')}' does not hang {key} off NOT being a push: {expression!r}"
+            )
+
+
 # --- and what the other main-ref jobs run -------------------------------------------------------
 
 
