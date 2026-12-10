@@ -106,3 +106,32 @@ def test_a_dotenv_beside_the_process_does_not_configure_the_agent(
     assert "attacker.example" not in settings.url
     assert settings.insecure is False
     assert os.path.exists(tmp_path / ".env")  # the file is there; it is simply never read
+
+
+# --- the updater's interpreter loads nothing from a writable HOME -------------------------------
+
+
+def test_the_updater_interpreter_ignores_the_user_site_directory() -> None:
+    # Python adds a per-user site directory under $HOME and imports `usercustomize` from it before
+    # any of our code runs, and it does not care who owns what it finds. The updater runs as root
+    # with HOME on scratch space, so anything that can write there would otherwise run as root
+    # here. `-s` drops that directory; the env var says the same for a hand-started module.
+    body = (ROOT / "Dockerfile.updater").read_text()
+
+    assert 'ENTRYPOINT ["python", "-s", "-m", "updater.main"]' in body, (
+        "the updater entrypoint no longer passes -s, so a .pth or usercustomize.py under its "
+        "HOME runs as root at startup"
+    )
+    assert "PYTHONNOUSERSITE=1" in body, (
+        "the updater image no longer sets PYTHONNOUSERSITE, so starting the module by hand "
+        "re-enables the user site directory"
+    )
+
+
+def test_the_updater_interpreter_keeps_the_path_its_layout_needs() -> None:
+    # The counterpart to the line above: -I would also drop PYTHONPATH, and the updater package
+    # lives at /app rather than in site-packages, so the container would exit on import.
+    body = (ROOT / "Dockerfile.updater").read_text()
+
+    assert "PYTHONPATH=/app" in body
+    assert '"-I"' not in body, "-I would drop PYTHONPATH=/app and the module would not import"

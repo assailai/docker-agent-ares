@@ -111,6 +111,67 @@ def test_read_target(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
     assert main._read_target() is None
 
 
+def test_read_target_is_bounded(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # The agent writes this file and the updater is the privileged half, so an unbounded read is a
+    # way for the unprivileged container to push this process past its memory limit and restart it
+    # whenever it likes. A restart is when startup content gets loaded, which is the point.
+    target = tmp_path / "update-target.json"
+    monkeypatch.setattr(main, "settings", _settings(target_file=target))
+
+    target.write_bytes(b'{"version": "2.5.0", "pad": "' + b"A" * main._MAX_TARGET_BYTES + b'"}')
+    assert main._read_target() is None, "an oversized handoff was read"
+
+    # and the bound is small, since the real file is one short JSON object
+    assert main._MAX_TARGET_BYTES <= 64 * 1024
+    target.write_text('{"version": "2.5.0"}')
+    assert main._read_target() == "2.5.0", "the bound refuses an ordinary handoff"
+
+
+def test_read_target_ignores_anything_that_is_not_a_plain_file(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A FIFO in place of the handoff would park this process in a read that never returns, which
+    # stops every later update as surely as a crash. A symlink is how a read of /data becomes a
+    # read of something else.
+    target = tmp_path / "update-target.json"
+    monkeypatch.setattr(main, "settings", _settings(target_file=target))
+
+    os.mkfifo(target)
+    assert main._read_target() is None, "a FIFO was read"
+    target.unlink()
+
+    elsewhere = tmp_path / "elsewhere.json"
+    elsewhere.write_text('{"version": "9.9.9"}')
+    target.symlink_to(elsewhere)
+    assert main._read_target() is None, "a symlink out of the data directory was followed"
+
+
+def test_read_target_survives_deeply_nested_json(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # RecursionError is a RuntimeError, not a ValueError, so it escapes the handler a malformed
+    # document is caught by and would end the tick rather than the read.
+    target = tmp_path / "update-target.json"
+    monkeypatch.setattr(main, "settings", _settings(target_file=target))
+    depth = main._MAX_TARGET_BYTES // 2
+    target.write_bytes(b"[" * depth + b"]" * depth)
+
+    assert main._read_target() is None
+
+
+def test_read_target_takes_only_a_version_string(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # the value is compared against release numbers and used to build an image ref, so a list or a
+    # number there is not a target, it is a later TypeError somewhere less obvious.
+    target = tmp_path / "update-target.json"
+    monkeypatch.setattr(main, "settings", _settings(target_file=target))
+
+    for body in ('{"version": 250}', '{"version": ["2.5.0"]}', '{"version": ""}', "[]", "7"):
+        target.write_text(body)
+        assert main._read_target() is None, f"{body} was read as a target"
+
+
 def test_verify_gate() -> None:
     # dev override returns the ref unpinned (with a warning); fail-closed (None) when on but
     # unconfigured (identity + issuer cleared, no key), even though the image now ships a default

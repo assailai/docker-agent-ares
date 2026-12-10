@@ -104,14 +104,15 @@ spec:
           imagePullPolicy: IfNotPresent
           command: ["sleep", "infinity"]
           # Mirrors deploy/k8s/ares-agent.yaml again: both containers run on a read only root
-          # with an emptyDir /tmp, so the e2e exercises the filesystem shape we ship.
+          # with an emptyDir /tmp, one EACH, so the e2e exercises the filesystem shape we ship.
+          # Sharing one let the agent plant code under the updater's HOME.
           securityContext:
             readOnlyRootFilesystem: true
             allowPrivilegeEscalation: false
             capabilities: { drop: ["ALL"] }
           volumeMounts:
             - { name: data, mountPath: /data }
-            - { name: tmp, mountPath: /tmp }
+            - { name: agent-tmp, mountPath: /tmp }
         - name: ares-updater
           image: ares-updater:2.4.0
           imagePullPolicy: IfNotPresent
@@ -125,12 +126,13 @@ spec:
             allowPrivilegeEscalation: false
             capabilities: { drop: ["ALL"] }
           volumeMounts:
-            - { name: tmp, mountPath: /tmp }
+            - { name: updater-tmp, mountPath: /tmp }
             - { name: data, mountPath: /data, readOnly: true }
             - { name: kube-api-access, mountPath: /var/run/secrets/kubernetes.io/serviceaccount, readOnly: true }
       volumes:
         - { name: data, persistentVolumeClaim: { claimName: ares-agent-data } }
-        - { name: tmp, emptyDir: {} }
+        - { name: agent-tmp, emptyDir: {} }
+        - { name: updater-tmp, emptyDir: {} }
         - name: kube-api-access
           projected:
             sources:

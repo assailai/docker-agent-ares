@@ -122,7 +122,7 @@ spec:
           volumeMounts:
             - name: data
               mountPath: /data
-            - name: tmp
+            - name: agent-tmp
               mountPath: /tmp
             # On a cluster behind a TLS-inspecting proxy, put the inspection root CA in a
             # ConfigMap and mount it here; the agent loads every PEM it finds and trusts them
@@ -161,7 +161,7 @@ spec:
             # below leaves unwritable. Point it at the emptyDir so a verify is never refused for
             # want of a cache.
             - name: HOME
-              value: "/tmp"
+              value: "/tmp"   # the updater's OWN emptyDir, which the agent cannot write
             # Fail-closed: verify the image's cosign signature before applying (CI signs published
             # images keyless via OIDC). The expected signer identity + issuer are baked into the
             # updater image; override ARES_UPDATE_COSIGN_IDENTITY / ARES_UPDATE_COSIGN_ISSUER only
@@ -180,7 +180,7 @@ spec:
             capabilities:
               drop: ["ALL"]
           volumeMounts:
-            - name: tmp
+            - name: updater-tmp
               mountPath: /tmp
             - name: data
               mountPath: /data        # reads the agent's update-target.json only
@@ -200,9 +200,16 @@ spec:
         - name: data
           persistentVolumeClaim:
             claimName: ares-agent-data
-        # Scratch space, because readOnlyRootFilesystem leaves none. One emptyDir into both
-        # containers keeps the manifest readable, and neither reads what the other writes.
-        - name: tmp
+        # Scratch space, because readOnlyRootFilesystem leaves none. ONE PER CONTAINER, and that
+        # is the whole point: the updater's HOME is /tmp, so cosign's Sigstore cache, its docker
+        # config, the merged CA bundle and Python's user site directory all live under it. Sharing
+        # one emptyDir let the unprivileged agent write every one of those, and a .pth file there
+        # runs as root in the updater on its next start. The agent is the half that parses what
+        # the scanned network sends back; the updater is the half holding a token that can patch
+        # this Deployment. They share nothing writable, and /data is read-only to the updater.
+        - name: agent-tmp
+          emptyDir: {}
+        - name: updater-tmp
           emptyDir: {}
         # The ServiceAccount token, projected into the updater container only (automount is off
         # above), so the target-facing agent never holds a token that can patch the Deployment.
