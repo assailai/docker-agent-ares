@@ -888,13 +888,54 @@ def test_repo_of_finds_the_repository_in_every_reference_form(ref: str, expected
     assert done.stdout == expected, f"repo_of({ref!r}) = {done.stdout!r}"
 
 
+#: every README section that starts or replaces a container, and the command in it that does.
+#: Option C runs the bootstrap script, which verifies inside itself rather than calling
+#: verify-images.sh, so it is checked by name against the script the rest of this file drives.
+_STARTING_SECTIONS = {
+    "### Option A: Docker run": "docker run -d --name ares-agent",
+    "### Option B: Docker Compose": "docker compose up -d",
+    "### Option C: Bootstrap script": None,
+    "### Option D: Kubernetes": "kubectl apply -f ares-agent.yaml",
+    "## Upgrading": "docker rm -f ares-agent",
+}
+
+
+def test_every_section_that_starts_a_container_is_covered_here() -> None:
+    """The list above is hand written, so this is what stops it going quietly out of date.
+
+    An Option E that nobody adds to it would otherwise be exactly the gap this whole group of
+    tests exists to close: a documented way in with no verification, sitting beside four that
+    have it.
+    """
+    # given every install heading the README offers, plus the upgrade
+    headings = set(re.findall(r"^#{2,3} (?:Option [A-Z]: .+|Upgrading)$", README.read_text(), re.M))
+
+    # then each one is covered above
+    assert headings == set(_STARTING_SECTIONS), (
+        f"README sections not covered by these tests: {headings - set(_STARTING_SECTIONS)}; "
+        f"covered but gone from the README: {set(_STARTING_SECTIONS) - headings}"
+    )
+
+
+def test_the_bootstrap_option_goes_through_the_script_that_verifies() -> None:
+    # given Option C's own section
+    readme = README.read_text()
+    start = readme.index("### Option C: Bootstrap script")
+    section = readme[start : readme.index("\n### ", start + 10)]
+
+    # then what it tells the operator to run is the script, which verifies before it starts
+    # anything (test_the_installer_verifies_before_it_starts_anything pins that end of it), and
+    # it does not hand out a docker run alongside, which would be the unverified path again
+    assert "bootstrap.sh" in section
+    assert "docker run" not in section, "Option C shows a docker run beside the script"
+
+
 @pytest.mark.parametrize(
     ("option", "apply_command"),
     [
-        ("### Option A: Docker run", "docker run -d --name ares-agent"),
-        ("### Option B: Docker Compose", "docker compose up -d"),
-        ("### Option D: Kubernetes", "kubectl apply -f ares-agent.yaml"),
-        ("## Upgrading", "docker rm -f ares-agent"),
+        (option, command)
+        for option, command in _STARTING_SECTIONS.items()
+        if command is not None
     ],
     ids=["docker-run", "compose", "kubernetes", "upgrade"],
 )

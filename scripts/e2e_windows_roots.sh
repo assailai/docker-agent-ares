@@ -60,20 +60,31 @@ PY
 # surviving root through Windows' own chain engine with server authentication as the application
 # policy, which is the same verdict Windows gives a browser.
 #
-# What is proven here is the half only a real Windows can answer: take a root the reader just
-# emitted, tell Windows to distrust it, read again, and it must be gone. That is the regression
-# itself, and it needs ONE store write, into Disallowed, which is not the write Windows puts a
-# consent dialog in front of. Adding to a Root store is, and a dialog cannot be answered from
-# -NonInteractive, which is why nothing here mints a certificate and installs it as a root.
+# Three throwaway roots, minted here and installed in LocalMachine\Root:
+#   ordinary       server-auth EKU            -> must come out
+#   distrusted     also in Disallowed         -> must not
+#   wrongpurpose   code-signing EKU only      -> must not
 #
-# The chain-engine half (a root held for a purpose that is not server authentication, and the
-# all-purposes-disabled case it stands in for) is pinned in tests/test_wsl_roots.py against the
-# PowerShell the installer actually runs, since it needs no Windows to read.
+# LocalMachine rather than CurrentUser because adding to a CurrentUser Root store raises a consent
+# dialog, and a dialog cannot be answered from -NonInteractive. The LocalMachine store takes an
+# administrator's write silently, which is what a CI runner has. Where it does not, this says so
+# and prints what Windows said rather than failing on a permission it cannot grant itself.
+#
+# The third root stands in for the all-purposes-disabled case too: disabling every purpose writes
+# an empty usage property, and the chain engine answers NotValidForUsage for that exactly as it
+# does for the wrong EKU. Asking the chain engine rather than reading the usage list is what makes
+# one case prove the other.
 # =============================================================================
 PS_SHELL="$(command -v powershell.exe || command -v "$WINDOWS_POWERSHELL" || true)"
 [ -n "$PS_SHELL" ] || { echo 'FAIL: no PowerShell to reach Windows with'; exit 1; }
 ps_err="$(mktemp)"
-trap 'rm -f "$roots" "$ps_err"' EXIT
+again="$(mktemp)"
+SUBJECT_MARK='ares-e2e-root'
+
+cleanup_roots() {
+    "$PS_SHELL" -NoProfile -NonInteractive -Command "foreach (\$n in 'My','Root','Disallowed') { \$s = New-Object System.Security.Cryptography.X509Certificates.X509Store \$n,'LocalMachine'; try { \$s.Open('ReadWrite'); foreach (\$c in @(\$s.Certificates | Where-Object { \$_.Subject -like '*$SUBJECT_MARK*' })) { \$s.Remove(\$c) } } catch { } finally { \$s.Close() } }" >/dev/null 2>&1 || true
+}
+trap 'rm -f "$roots" "$ps_err" "$again"; cleanup_roots' EXIT
 
 ps() {  # <one-line PowerShell, no double quote> -> its stdout; stderr lands in $ps_err
     local out rc
@@ -85,14 +96,49 @@ ps() {  # <one-line PowerShell, no double quote> -> its stdout; stderr lands in 
     return "$rc"
 }
 
-# A thumbprint is the SHA-1 of the DER, upper case and unseparated, which is how Windows names a
-# certificate in its stores. Taking the LAST block keeps the choice away from the first entries,
-# which is where a store tends to hold its oldest and most load-bearing roots.
-picked="$(python3 - "$roots" <<'PY'
+skip() {  # <why> -> say the distrust checks did not run, and why, then leave green
+    echo "SKIP: $1, so the Root-store checks did NOT run."
+    echo "      PowerShell said:"
+    sed 's/^/        /' "$ps_err" | head -20
+    echo "PASS (read and load only)"
+    exit 0
+}
+
+cleanup_roots
+echo '==> Minting three throwaway roots and installing them in LocalMachine\Root'
+# -TextExtension sets the EKU; CA=true makes each a root rather than a leaf. The certificate goes
+# into My first because New-SelfSignedCertificate writes the private key there, then into Root.
+mint() {  # <suffix> <EKU oid> -> the thumbprint
+    ps "(New-SelfSignedCertificate -Subject 'CN=${SUBJECT_MARK}-$1' -CertStoreLocation 'Cert:\\LocalMachine\\My' -KeyUsage CertSign,CRLSign,DigitalSignature -TextExtension @('2.5.29.19={text}CA=true','2.5.29.37={text}$2')).Thumbprint"
+}
+place() {  # <thumbprint> <store leaf>
+    ps "\$c = Get-Item 'Cert:\\LocalMachine\\My\\$1'; \$s = New-Object System.Security.Cryptography.X509Certificates.X509Store '$2','LocalMachine'; \$s.Open('ReadWrite'); \$s.Add(\$c); \$s.Close(); 'placed'"
+}
+
+SERVER_AUTH='1.3.6.1.5.5.7.3.1'
+CODE_SIGNING='1.3.6.1.5.5.7.3.3'
+ORDINARY="$(mint ordinary "$SERVER_AUTH")" || skip "Windows would not mint a test certificate"
+DISTRUSTED="$(mint distrusted "$SERVER_AUTH")" || skip "Windows would not mint a test certificate"
+WRONGPURPOSE="$(mint wrongpurpose "$CODE_SIGNING")" || skip "Windows would not mint a test certificate"
+for thumb in "$ORDINARY" "$DISTRUSTED" "$WRONGPURPOSE"; do
+    case "$thumb" in
+        [0-9A-Fa-f][0-9A-Fa-f]*) ;;
+        *) skip "minting a test certificate produced no thumbprint ('$thumb')" ;;
+    esac
+    [ "$(place "$thumb" Root)" = placed ] || skip "Windows would not install a test root"
+done
+[ "$(place "$DISTRUSTED" Disallowed)" = placed ] || skip "Windows would not distrust a test root"
+echo "    ordinary=$ORDINARY distrusted=$DISTRUSTED wrongpurpose=$WRONGPURPOSE"
+
+echo '==> Reading the stores again, the way the installer does'
+windows_roots_pem > "$again"
+
+python3 - "$again" "$ORDINARY" "$DISTRUSTED" "$WRONGPURPOSE" <<'PY'
 import hashlib
 import ssl
 import sys
 
+path, ordinary, distrusted, wrongpurpose = (a.upper() for a in sys.argv[1:5])
 blocks, current = [], []
 for line in open(sys.argv[1], encoding='ascii', errors='replace'):
     if line.startswith('-----BEGIN CERTIFICATE-----'):
@@ -101,65 +147,18 @@ for line in open(sys.argv[1], encoding='ascii', errors='replace'):
         blocks.append('-----BEGIN CERTIFICATE-----\n' + ''.join(current) + '-----END CERTIFICATE-----\n')
     else:
         current.append(line)
-prints = [hashlib.sha1(ssl.PEM_cert_to_DER_cert(b)).hexdigest().upper() for b in blocks]
-# the count is the DISTINCT one, which is what the reader is asked for and what the second read
-# is compared against: a raw block count would make a duplicate look like a missing certificate
-print(prints[-1], len(set(prints)))
-PY
-)"
-victim="${picked%% *}"
-before="${picked##* }"
-case "$victim:$before" in
-    [0-9A-F][0-9A-F]*:[0-9]*) ;;
-    *) echo "FAIL: could not pick a root to distrust (got '$picked')"; exit 1 ;;
-esac
-echo "==> Telling Windows to distrust one root the reader emitted ($victim)"
 
-undistrust() {
-    ps "\$s = New-Object System.Security.Cryptography.X509Certificates.X509Store 'Disallowed','CurrentUser'; \$s.Open('ReadWrite'); foreach (\$c in @(\$s.Certificates | Where-Object { \$_.Thumbprint -eq '$victim' })) { \$s.Remove(\$c) }; \$s.Close()" >/dev/null 2>&1 || true
-}
-
-added=""
-added="$(ps "\$t = '$victim'; \$c = \$null; foreach (\$store in 'Cert:\\LocalMachine\\Root', 'Cert:\\CurrentUser\\Root') { if (-not \$c -and (Test-Path \$store)) { \$c = @(Get-ChildItem -Path \$store | Where-Object { \$_.Thumbprint -eq \$t })[0] } }; if (-not \$c) { throw 'the emitted root is in neither Root store' }; \$s = New-Object System.Security.Cryptography.X509Certificates.X509Store 'Disallowed','CurrentUser'; \$s.Open('ReadWrite'); \$s.Add(\$c); \$s.Close(); 'added'")" || true
-
-if [ "$added" != "added" ]; then
-    echo "SKIP: Windows would not let this run distrust a root, so the Disallowed half was NOT checked."
-    echo "      PowerShell said:"
-    sed 's/^/        /' "$ps_err" | head -20
-    echo "PASS (read and load only)"
-    exit 0
-fi
-trap 'rm -f "$roots" "$ps_err"; undistrust' EXIT
-
-echo '==> Reading the stores again, the way the installer does'
-again="$(mktemp)"
-trap 'rm -f "$roots" "$ps_err" "$again"; undistrust' EXIT
-windows_roots_pem > "$again"
-
-python3 - "$again" "$victim" "$before" <<'PY'
-import hashlib
-import ssl
-import sys
-
-path, victim, before = sys.argv[1], sys.argv[2], int(sys.argv[3])
-blocks, current = [], []
-for line in open(path, encoding='ascii', errors='replace'):
-    if line.startswith('-----BEGIN CERTIFICATE-----'):
-        current = []
-    elif line.startswith('-----END CERTIFICATE-----'):
-        blocks.append('-----BEGIN CERTIFICATE-----\n' + ''.join(current) + '-----END CERTIFICATE-----\n')
-    else:
-        current.append(line)
-
+# a Windows thumbprint is the SHA-1 of the DER, upper case and unseparated
 emitted = {hashlib.sha1(ssl.PEM_cert_to_DER_cert(b)).hexdigest().upper() for b in blocks}
-print(f'the reader emitted {len(emitted)} certificate(s), {before} before the root was distrusted')
+print(f'the reader emitted {len(emitted)} certificate(s)')
 
 failures = []
-if victim in emitted:
-    failures.append('a root Windows has been told to distrust is STILL exported as an anchor')
-# exactly one fewer, so this cannot pass by the reader having quietly stopped emitting anything
-if len(emitted) != before - 1:
-    failures.append(f'expected {before - 1} certificates after distrusting one, got {len(emitted)}')
+if ordinary not in emitted:
+    failures.append('an ordinary server-auth root in Root was NOT emitted')
+if distrusted in emitted:
+    failures.append('a root that is also in Disallowed WAS emitted')
+if wrongpurpose in emitted:
+    failures.append('a root Windows does not accept for server authentication WAS emitted')
 for failure in failures:
     print('FAIL: ' + failure)
 sys.exit(1 if failures else 0)
