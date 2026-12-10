@@ -71,7 +71,9 @@ class Rehearsal(NamedTuple):
 
 
 class Release(Protocol):
-    def __call__(self, *, tag_at: str | None = ..., moved_on: bool = ...) -> Rehearsal: ...
+    def __call__(
+        self, *, tag_at: str | None = ..., moved_on: bool = ..., merged: bool = ...
+    ) -> Rehearsal: ...
 
 
 @pytest.fixture
@@ -94,7 +96,9 @@ def release(tmp_path: Path) -> Release:
     stubbed. Only `gh` is a shim: a GitHub release says nothing about which commit the tag names.
     """
 
-    def _run(*, tag_at: str | None = None, moved_on: bool = False) -> Rehearsal:
+    def _run(
+        *, tag_at: str | None = None, moved_on: bool = False, merged: bool = False
+    ) -> Rehearsal:
         version = "3.15.1"
         repo, remote, shims = tmp_path / "repo", tmp_path / "origin.git", tmp_path / "bin"
         shims.mkdir()
@@ -110,6 +114,23 @@ def release(tmp_path: Path) -> Release:
 
         commits: dict[str, str] = {}
         for name, marker in (("old", "3.14.3"), ("previous", "3.15.0"), ("bump", version)):
+            if merged and name == "bump":
+                # the bump arrives the way a release PR really lands: on a branch, merged with a
+                # merge commit. Every commit on that branch is then an ancestor of main through
+                # the merge's SECOND parent, and each one at or after the bump reads the new
+                # version, so ancestry plus the version file no longer tells them from main's own.
+                _git(repo, "checkout", "-q", "-b", "release-branch")
+                (repo / "agent/__version__.py").write_text(f'__version__ = "{marker}"\n')
+                _git(repo, "add", "-A")
+                _git(repo, "commit", "-q", "-m", f"release {marker}")
+                commits["pr"] = _git(repo, "rev-parse", "HEAD")
+                (repo / "NOTES.md").write_text("review feedback\n")
+                _git(repo, "add", "-A")
+                _git(repo, "commit", "-q", "-m", "address review")
+                _git(repo, "checkout", "-q", "main")
+                _git(repo, "merge", "-q", "--no-ff", "-m", f"Merge release {marker}", "release-branch")
+                commits[name] = _git(repo, "rev-parse", "HEAD")
+                continue
             (repo / "agent/__version__.py").write_text(f'__version__ = "{marker}"\n')
             _git(repo, "add", "-A")
             _git(repo, "commit", "-q", "-m", f"release {marker}")
@@ -208,6 +229,44 @@ def test_a_release_tagged_but_never_published_still_builds_its_images(
     # but no images", which the README used to document as something to avoid by hand
     assert cut.returncode == 0, cut.output
     assert cut.build == "true"
+
+
+def test_a_tag_on_a_pr_branch_commit_of_the_release_itself_fails_the_run(
+    release: Release,
+) -> None:
+    # given the release PR landing as a merge commit, with the tag parked on a commit of the PR
+    # branch rather than on main. That commit is an ancestor of main through the merge's second
+    # parent and reads the version being cut, so ancestry and the version file both pass it
+    cut = release(tag_at="pr", merged=True)
+
+    # then the run fails. main's own history is its first-parent chain, and a commit that only
+    # merged into main was never main's reviewed tip, whatever the merge made it an ancestor of
+    assert cut.returncode == 1, cut.output
+    assert "not in the history of main" in cut.output
+    assert "first-parent" in cut.output
+    assert cut.build is None, "a refused tag must not tell the images job anything"
+
+
+def test_the_merge_that_cut_the_version_is_a_tag_the_run_accepts(release: Release) -> None:
+    # given the same merge, tagged where the tag belongs: on the merge commit on main
+    cut = release(tag_at="bump", merged=True)
+
+    # then it builds. The first-parent rule must not refuse the honest case it exists to protect
+    assert cut.returncode == 0, cut.output
+    assert cut.build == "true"
+
+
+def test_a_tag_parked_on_an_older_release_while_this_one_is_being_cut_fails(
+    release: Release,
+) -> None:
+    # given this very push being the one that cut the version, with v<version> already existing
+    # somewhere else. Reporting that as an earlier release is how the images came to be silently
+    # skipped while the ruleset froze a tag nobody had reviewed
+    cut = release(tag_at="unreachable")
+
+    # then the run fails rather than ending green with nothing built
+    assert cut.returncode == 1, cut.output
+    assert cut.build is None
 
 
 def test_an_earlier_releases_tag_is_left_alone(release: Release) -> None:
