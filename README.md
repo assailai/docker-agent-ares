@@ -469,7 +469,31 @@ trusts for TLS server authentication (one line of PowerShell, through WSL), stor
 `ares-agent-ca` volume, and checks again. The agent and the updater then mount that volume at
 `/certs`, so they reach Ares and verify later updates through the same proxy. Nothing changes on
 a host where the first check passes, and nothing needs configuring. The agent's trust line reads
-`/certs (1 file)`. If your inspection root rotates, re-run the install command.
+`/certs (1 file)`.
+
+It takes Windows' own verdict on each root, not the fact that the root is in the store. Every
+certificate in `LocalMachine\Root` and `CurrentUser\Root` is handed back to Windows to build a
+chain for TLS server authentication, and only the ones Windows itself accepts are exported.
+Anything in `LocalMachine\Disallowed` or `CurrentUser\Disallowed`, or marked for purposes that
+do not include server authentication, is left behind, so putting a certificate in the Root store
+is not on its own enough to make the agent trust it.
+
+**How a revoked root stops being trusted.** The volume is a copy of the Windows stores taken at
+install time, and nothing re-reads it on its own. Re-running the install command is what
+propagates a change:
+
+```bash
+curl -fsSL https://ares.assailai.com/install.sh | bash -s -- --token ares_agt_...
+```
+
+Every install re-reads the stores and rewrites the volume before it verifies anything, whether or
+not the previous install needed extra roots. So distrusting a root in Windows, then re-running
+the installer, is a bounded, repeatable way to take it away from the agent and the updater. If
+Windows reports nothing at all for TLS server authentication, the installer empties the stored
+copy rather than keeping the old one, and says so. The containers only pick the change up when
+they are recreated, which the install command does; `docker restart ares-agent ares-updater` is
+enough when the file changed but the mount did not. Until you do one of those, both containers
+are still verifying against the copy they started with.
 
 Two cases need more than the host store:
 

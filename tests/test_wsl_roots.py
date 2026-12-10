@@ -5,6 +5,11 @@ Windows trusts the proxy's. After a check fails on an untrusted certificate, the
 the roots Windows trusts, puts them in a volume, and checks once more (``adopt_windows_roots``).
 An install that does not hit that failure must run exactly as before, which is most of what is
 pinned here.
+
+Two things keep that stored copy honest. Windows' own verdict decides what goes in, so a root the
+machine distrusts is not exported just for sitting in the Root store. And every install rewrites
+the copy from the stores as they are that day, so re-running the installer is what propagates a
+revocation.
 """
 
 from __future__ import annotations
@@ -351,3 +356,163 @@ def test_an_agent_whose_verification_needed_nothing_gets_nothing(tmp_path: Path)
 
     # then its arguments carry no roots volume
     assert not any("/certs" in arg for arg in args)
+
+
+def _resync_on(
+    workdir: Path,
+    *,
+    platform: str = "wsl",
+    volume_exists: bool = True,
+    windows_roots: str | None = _WINDOWS_ROOTS,
+    engine_stores_roots: bool = True,
+) -> _Install:
+    """Run the installer's resync_windows_roots against a stub engine.
+
+    ``volume_exists`` is whether an earlier install already left a roots volume behind."""
+    calls = workdir / "calls"
+    seeded = workdir / "seeded"
+    powershell_argv = workdir / "powershell-argv"
+    for path in (calls, seeded, powershell_argv):
+        path.touch()
+    stubs = workdir / "bin"
+    stubs.mkdir()
+    (stubs / "timeout").write_text('#!/bin/sh\nshift\nexec "$@"\n')
+    if windows_roots is not None:
+        (stubs / "powershell.exe").write_text(
+            f'#!/bin/sh\nprintf \'%s\\n\' "$@" > {shlex.quote(str(powershell_argv))}\n'
+            'printf \'%s\' "$WINDOWS_ROOTS"\n'
+        )
+    for stub in stubs.iterdir():
+        stub.chmod(0o755)
+
+    functions = "\n".join(
+        _function(name) for name in ("windows_roots_pem", "seed_ca_volume", "resync_windows_roots")
+    )
+    harness = f"""
+set -euo pipefail
+step() {{ :; }}
+info() {{ echo "INFO $1"; }}
+warn() {{ echo "WARN $1"; }}
+engine() {{
+    echo "$*" >> {shlex.quote(str(calls))}
+    case "$1 ${{2:-}}" in
+        "volume inspect") [ "$VOLUME_EXISTS" = yes ] ;;
+        "volume create") [ "$ENGINE_STORES_ROOTS" = yes ] ;;
+        "create "*) echo seed-container ;;
+        "cp "*) cp "$2" {shlex.quote(str(seeded))} ;;
+        *) return 0 ;;
+    esac
+}}
+RUNTIME=engine
+PLATFORM={platform}
+{_constants()}
+WINDOWS_ROOTS_PS={shlex.quote(_windows_roots_script())}
+{functions}
+resync_windows_roots
+echo "RESYNCED"
+"""
+    env = {
+        "PATH": f"{stubs}:/usr/bin:/bin",
+        "WINDOWS_ROOTS": windows_roots or "",
+        "VOLUME_EXISTS": "yes" if volume_exists else "no",
+        "ENGINE_STORES_ROOTS": "yes" if engine_stores_roots else "no",
+    }
+    done = subprocess.run([BASH, "-c", harness], capture_output=True, text=True, env=env, timeout=30)
+    return _Install(
+        status=done.returncode,
+        output=done.stdout + done.stderr,
+        calls=calls.read_text().splitlines(),
+        seeded=seeded.read_text(),
+        powershell=powershell_argv.read_text().splitlines(),
+    )
+
+
+def test_every_install_rewrites_the_stored_roots_from_todays_windows_stores(
+    tmp_path: Path,
+) -> None:
+    # given a host where an earlier install stored a roots volume, and Windows now trusts one root
+    only_one = "-----BEGIN CERTIFICATE-----\r\nUFVCTElDIFJPT1Q=\r\n-----END CERTIFICATE-----\r\n"
+
+    # when the installer is re-run
+    resync = _resync_on(tmp_path, windows_roots=only_one)
+
+    # then the volume holds what Windows trusts today, not what the earlier install put there
+    assert resync.status == 0, resync.output
+    assert resync.seeded == only_one.replace("\r", "")
+    assert "INFO Replaced the stored copy with the roots Windows trusts today." in resync.output
+
+
+def test_the_resync_happens_before_anything_is_verified() -> None:
+    # given the calls the installer makes, in order
+    calls = [line.split("#", 1)[0].strip() for line in _function("main").splitlines()]
+
+    # then the roots are re-read first, so the check that follows is made against today's roots
+    assert calls.index("resync_windows_roots") < calls.index("verify_images")
+
+
+def test_a_host_with_no_stored_roots_is_left_alone(tmp_path: Path) -> None:
+    # given a first install, or one whose volume an operator removed
+    resync = _resync_on(tmp_path, volume_exists=False)
+
+    # then Windows is not read and nothing is created: there is no stale copy to replace
+    assert resync.status == 0, resync.output
+    assert resync.powershell == []
+    assert resync.calls == ["volume inspect ares-agent-ca"]
+
+
+@pytest.mark.parametrize("platform", ["linux", "macos"])
+def test_nothing_is_resynced_anywhere_but_wsl(platform: str, tmp_path: Path) -> None:
+    # given a host with no Windows behind it
+    resync = _resync_on(tmp_path, platform=platform)
+
+    # then the installer does not even ask the engine about the volume
+    assert resync.status == 0, resync.output
+    assert resync.calls == []
+    assert resync.powershell == []
+
+
+def test_roots_windows_no_longer_reports_are_dropped_rather_than_kept(tmp_path: Path) -> None:
+    # given a host where Windows now trusts nothing for TLS server authentication, which is what
+    # revoking the one root an inspecting proxy used looks like
+    resync = _resync_on(tmp_path, windows_roots="")
+
+    # then the stored copy is emptied, never left holding the roots it is meant to drop, and the
+    # operator is told so before the verification that may now fail
+    assert resync.status == 0, resync.output
+    assert resync.seeded.strip() == ""
+    assert (
+        "WARN Windows reports no roots for TLS server authentication, so the stored copy now "
+        "holds none." in resync.output
+    )
+
+
+def test_an_engine_that_will_not_rewrite_the_volume_says_so_and_the_install_goes_on(
+    tmp_path: Path,
+) -> None:
+    # given an engine that refuses, when the installer re-reads the roots
+    resync = _resync_on(tmp_path, engine_stores_roots=False)
+
+    # then the install is not stopped by it, and the operator hears the copy is still the old one
+    assert resync.status == 0, resync.output
+    assert "RESYNCED" in resync.output
+    assert (
+        "WARN The engine would not rewrite the ares-agent-ca volume, so it still holds the roots "
+        "an earlier install stored." in resync.output
+    )
+
+
+def test_windows_own_verdict_decides_what_is_exported() -> None:
+    # given the PowerShell the installer runs on Windows
+    script = _windows_roots_script()
+
+    # then it asks Windows to build a chain, for TLS server authentication, rather than treating
+    # membership of the Root store as trust
+    assert "X509Chain" in script and ".Build(" in script
+    assert "1.3.6.1.5.5.7.3.1" in script
+    assert "ApplicationPolicy.Add" in script
+    # and a root the machine distrusts is subtracted, from either store that can hold it
+    assert "Cert:\\LocalMachine\\Disallowed" in script
+    assert "Cert:\\CurrentUser\\Disallowed" in script
+    assert "-not $distrusted.Contains(" in script
+    # one certificate in both LocalMachine and CurrentUser is exported once
+    assert "Sort-Object -Property Thumbprint -Unique" in script
