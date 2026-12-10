@@ -57,7 +57,9 @@ def _function(name: str, script: Path = BOOTSTRAP) -> str:
 def _constants(script: Path = BOOTSTRAP) -> str:
     """The script's own one-line values for everything the functions under test read. The
     PowerShell heredoc is left out here; :func:`_windows_roots_script` reads it."""
-    names = r"COSIGN_(?:IMAGE|IDENTITY|ISSUER)|ANNOTATED_SINCE|EXTRA_CA_\w+|CA_\w+|WINDOWS_(?!ROOTS_PS)\w+"
+    # COSIGN_\w+ rather than a list of three: a harness that hand-copies the script's constants
+    # goes quietly out of date, and under `set -u` the stub shell then dies somewhere unrelated.
+    names = r"COSIGN_\w+|ANNOTATED_SINCE|EXTRA_CA_\w+|CA_\w+|WINDOWS_(?!ROOTS_PS)\w+"
     return "\n".join(re.findall(rf"^(?:{names})=.*$", script.read_text(), flags=re.M))
 
 

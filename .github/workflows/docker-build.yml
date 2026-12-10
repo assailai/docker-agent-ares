@@ -51,6 +51,23 @@ jobs:
             image: assailai/ares-updater
 
     steps:
+      # `on: workflow_call` in a public repository means ANY repository can call this, and every
+      # context a called workflow runs in is the caller's: its `github.ref`, its `release`
+      # environment, its secrets, its checkout. The only thing that stays ours is the SAN Fulcio
+      # writes, which names this file. So a stranger could build their own Dockerfile, push it to
+      # the ares repositories with a registry token they had stolen, and have it signed under the
+      # one identity the whole fleet trusts, without ever touching this repository.
+      #
+      # `github.repository` is the caller's, which is exactly what has to be checked, and this is
+      # the first step so the job stops before the checkout, before the registry login, and before
+      # any action asks for the OIDC token. It does not consult `push`: a build that signs nothing
+      # still gets a token, and a token is the thing worth stealing.
+      - name: Refuse to run for another repository
+        if: github.repository != 'assailai/docker-agent-ares'
+        run: |
+          echo "::error::This workflow was called by ${{ github.repository }}. It builds and signs the Ares images under an identity that only assailai/docker-agent-ares may use, so it refuses every other caller."
+          exit 1
+
       # Fulcio takes the certificate SAN from job_workflow_ref, and the ref there is the CALLER's.
       # The updater trusts exactly one: this workflow at refs/heads/main, the protected branch.
       # Anything else must not reach the registry login, the push or the signature, so fail before
@@ -179,6 +196,14 @@ jobs:
           role="${IMAGE##*/ares-}"
           args=(sign --recursive --yes -a "ares.image=${role}")
           if [ -n "$RELEASE" ]; then
+            # the release is an input, so it says what the caller asked for. Signing it unchecked
+            # would let a build claim a release it is not: the bytes being signed are the checked
+            # out commit's, so that commit's version file is what decides.
+            built="$(sed -n 's/^__version__ = "\(.*\)"/\1/p' agent/__version__.py)"
+            if [ "$built" != "$RELEASE" ]; then
+              echo "::error::asked to sign these bytes as release ${RELEASE}, but the commit being built reads ${built:-nothing}"
+              exit 1
+            fi
             args+=(-a "ares.release=${RELEASE}")
           fi
           cosign "${args[@]}" "${IMAGE}@${DIGEST}"

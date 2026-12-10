@@ -39,6 +39,18 @@ def _function(name: str, script: Path) -> str:
     return match.group(0)
 
 
+def _source_claims(script: Path) -> str:
+    """The script's OWN certificate-claim constants, not copies of them.
+
+    The identity above is deliberately fake, because what these tests read is the argument list
+    rather than a real signature. These two are taken from the script so adding another one does
+    not leave the stub shell undefined under ``set -u``, which is what reading them by hand did.
+    """
+    lines = re.findall(r"^COSIGN_SOURCE_\w+=.*$", script.read_text(), flags=re.M)
+    assert lines, f"{script.name} no longer pins the certificate's repository and ref"
+    return "\n".join(lines)
+
+
 def _cosign_args(script: Path, ref: str) -> tuple[int, list[str]]:
     """What ``verify_image`` would hand cosign for ``ref``, and whether it got that far.
 
@@ -51,6 +63,7 @@ set -u
 COSIGN_IMAGE="ghcr.io/sigstore/cosign/cosign:v2"
 COSIGN_IDENTITY="^identity$"
 COSIGN_ISSUER="https://token.actions.githubusercontent.com"
+{_source_claims(script)}
 ANNOTATED_SINCE="3.17.0"
 EXTRA_CA_VOLUME=""
 error() {{ printf 'error: %s\\n' "$*" >&2; }}
@@ -191,3 +204,75 @@ def test_the_release_build_passes_the_version_it_cut() -> None:
     document = yaml.safe_load(AUTO_TAG.read_text())
     images = document["jobs"]["images"]
     assert images["with"]["release_version"] == "${{ needs.tag.outputs.version }}"
+
+
+# --- whose run signed it ------------------------------------------------------------------------
+#
+# The SAN names this workflow, and `on: workflow_call` in a public repository means anyone can run
+# this workflow. So the SAN is identical for a run that belongs to a stranger, and a registry token
+# was all it took to get a signature the whole fleet trusts. The certificate also carries who the
+# run belonged to and on which ref, neither of which a caller chooses.
+
+
+def _claim(path: Path, name: str) -> str:
+    match = re.search(rf'^{name}="(.+)"$', path.read_text(), re.M)
+    assert match, f"{path.name} no longer pins {name}"
+    return match.group(1)
+
+
+@_SCRIPTS
+def test_the_verifier_ties_the_signature_to_this_repository_and_ref(script: Path) -> None:
+    # given the arguments the script hands cosign for a release
+    _, args = _cosign_args(script, "docker.io/assailai/ares-agent:3.17.0")
+
+    # then it asks for the certificate's own source repository and ref, not the SAN alone
+    assert "--certificate-github-workflow-repository" in args
+    assert args[args.index("--certificate-github-workflow-repository") + 1] == (
+        "assailai/docker-agent-ares"
+    )
+    assert "--certificate-github-workflow-ref" in args
+    assert args[args.index("--certificate-github-workflow-ref") + 1] == "refs/heads/main"
+
+
+def test_all_three_verifiers_demand_the_same_repository_and_ref() -> None:
+    """Two that agree and one that does not is one install path still taking any caller's run."""
+    config = (ROOT / "updater/config.py").read_text()
+    python_repo = re.search(r'cosign_source_repository: str = "(.+)"', config)
+    python_ref = re.search(r'cosign_source_ref: str = "(.+)"', config)
+    assert python_repo and python_ref, "updater/config.py no longer pins the source claims"
+
+    repos = {_claim(BOOTSTRAP, "COSIGN_SOURCE_REPO"), _claim(VERIFY, "COSIGN_SOURCE_REPO")}
+    refs = {_claim(BOOTSTRAP, "COSIGN_SOURCE_REF"), _claim(VERIFY, "COSIGN_SOURCE_REF")}
+    assert repos == {python_repo.group(1)}, f"the verifiers disagree on the repository: {repos}"
+    assert refs == {python_ref.group(1)}, f"the verifiers disagree on the ref: {refs}"
+
+
+def test_the_updater_passes_the_source_claims_to_cosign() -> None:
+    verify_py = (ROOT / "updater/verify.py").read_text()
+    assert '"--certificate-github-workflow-repository"' in verify_py
+    assert '"--certificate-github-workflow-ref"' in verify_py
+    assert "settings.cosign_source_repository" in verify_py
+    assert "settings.cosign_source_ref" in verify_py
+
+
+def test_the_build_refuses_a_caller_that_is_not_this_repository() -> None:
+    """The guard has to be the FIRST step and must not read `push`.
+
+    Everything after it either checks out the caller's code or asks for the OIDC token, and a
+    build that signs nothing still gets a token.
+    """
+    document = yaml.safe_load(BUILD.read_text())
+    steps = document["jobs"]["build-and-push"]["steps"]
+    guard = steps[0]
+    assert guard["if"] == "github.repository != 'assailai/docker-agent-ares'", guard
+    assert "exit 1" in guard["run"]
+    # nothing before it, and nothing in its condition that an input could turn off
+    assert "inputs." not in guard["if"]
+
+
+def test_the_release_annotation_matches_the_commit_being_built() -> None:
+    """`release_version` is an input, so on its own it says only what the caller claimed."""
+    run = _sign_step()["run"]
+    assert "agent/__version__.py" in run, "the signed release is not checked against the commit"
+    assert 'if [ "$built" != "$RELEASE" ]; then' in run
+    assert run.index("$built") < run.index('args+=(-a "ares.release=${RELEASE}")')

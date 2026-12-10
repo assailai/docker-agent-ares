@@ -75,6 +75,10 @@ def verify(
             settings.cosign_identity,
             "--certificate-oidc-issuer",
             settings.cosign_issuer,
+            "--certificate-github-workflow-repository",
+            settings.cosign_source_repository,
+            "--certificate-github-workflow-ref",
+            settings.cosign_source_ref,
         ]
     else:
         logger.error(

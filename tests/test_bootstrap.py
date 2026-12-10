@@ -891,10 +891,12 @@ def test_repo_of_finds_the_repository_in_every_reference_form(ref: str, expected
 @pytest.mark.parametrize(
     ("option", "apply_command"),
     [
+        ("### Option A: Docker run", "docker run -d --name ares-agent"),
         ("### Option B: Docker Compose", "docker compose up -d"),
         ("### Option D: Kubernetes", "kubectl apply -f ares-agent.yaml"),
+        ("## Upgrading", "docker rm -f ares-agent"),
     ],
-    ids=["compose", "kubernetes"],
+    ids=["docker-run", "compose", "kubernetes", "upgrade"],
 )
 def test_the_documented_install_verifies_before_it_starts_anything(
     option: str, apply_command: str
@@ -908,12 +910,40 @@ def test_the_documented_install_verifies_before_it_starts_anything(
     # then the verify step is in it, and it comes BEFORE the command that starts the containers.
     # On Kubernetes this ordering is the whole control - kubectl applies a bare tag quite happily -
     # so a README that lost the step, or printed it afterwards, would leave the k8s path exactly
-    # where ARES-2351 found it.
+    # where it was found. EVERY section that starts or replaces a container is listed here, not
+    # the two that were easiest to make verify: the docker run install and the upgrade beside it
+    # were the paths left pulling a mutable tag, and the dashboard hands the first one out.
     assert "verify-images.sh" in section, f"{option} no longer tells the operator to verify"
     assert apply_command in section, f"{option} no longer shows {apply_command!r}"
     assert section.index("verify-images.sh") < section.index(apply_command), (
         f"{option} starts the containers before verifying them"
     )
+
+
+@pytest.mark.parametrize(
+    "option",
+    ["### Option A: Docker run", "## Upgrading"],
+    ids=["docker-run", "upgrade"],
+)
+def test_the_documented_docker_run_starts_a_digest_and_never_a_tag(option: str) -> None:
+    """Verifying and then starting the tag anyway checks the wrong bytes.
+
+    The tag is resolved again by the pull, and whoever can write to the Docker Hub repositories
+    can move it in between. The two paths here are the ones that used to do exactly that.
+    """
+    # given the section, and the lines of it that start a container
+    readme = README.read_text()
+    start = readme.index(option)
+    section = readme[start : readme.index("\n### ", start + len(option))]
+
+    # then what it runs is the digest the verify step wrote, and the image is nowhere named by tag
+    assert "ARES_AGENT_DIGEST" in section, f"{option} does not start the verified digest"
+    tagged = [
+        line
+        for line in section.splitlines()
+        if "assailai/ares-agent:" in line and not line.lstrip().startswith("#")
+    ]
+    assert not tagged, f"{option} still names the image by tag: {tagged}"
 
 
 # --- what a failed verification tells the operator ----------------------------------------------
@@ -997,7 +1027,9 @@ def _verify_through(
     text = script.read_text()
     constants = "\n".join(
         re.findall(
-            r"^(?:COSIGN_(?:IMAGE|IDENTITY|ISSUER)|ANNOTATED_SINCE|EXTRA_CA_(?:MOUNT|VOLUME))=.*$",
+            # COSIGN_\w+ rather than a list: a harness that hand-copies the script's constants
+            # goes quietly out of date, and under `set -u` the stub shell dies somewhere unrelated
+            r"^(?:COSIGN_\w+|ANNOTATED_SINCE|EXTRA_CA_(?:MOUNT|VOLUME))=.*$",
             text,
             flags=re.M,
         )
