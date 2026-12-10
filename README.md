@@ -78,16 +78,29 @@ The options below just show the *shape* of what the dashboard hands you (each ne
 
 ### Option A: Docker run
 
-The dashboard's Deploy flow gives you exactly this command, filled in. Pin to a specific version
-(the deploy command shows the current release); avoid `:latest` so deploys are reproducible.
+The dashboard's Deploy flow gives you exactly this command, filled in.
 
 ```bash
+bash scripts/verify-images.sh        # cosign-verifies both images, writes their digests to .env
+. ./.env                             # ARES_AGENT_DIGEST: the digest it just checked
 docker run -d --name ares-agent \
   -e ARES_TOKEN=<your-registration-token> \
   -v ares-agent-data:/data \
   --restart unless-stopped \
-  docker.io/assailai/ares-agent:<version>
+  "$ARES_AGENT_DIGEST"
 ```
+
+The first command is not optional, and the container is started on the **digest** it verified
+rather than on the tag. A tag can be repointed by anyone who can write to the Docker Hub
+repositories, and this container is handed your registration token and a position inside your
+network, so starting one by tag means running whatever that tag names today. A digest cannot be
+repointed at all. Point it at another release with `ARES_VERSION=X.Y.Z` before the first command.
+
+It is fail-closed: a host that cannot reach ghcr.io (for cosign), Fulcio or Rekor stops here
+rather than starting something it could not check. If it fails, the report quotes cosign, and
+[When the installer cannot verify an image](#when-the-installer-cannot-verify-an-image) says what
+each error means. [Option C](#option-c-bootstrap-script) does all of this in one command and is
+the easier path if you have no checkout of this repository.
 
 Watch it enroll and come online:
 
@@ -590,10 +603,15 @@ Settings -> Agents) rather than a moving tag, so deploys are reproducible. The `
 holds the agent's identity, so an upgrade is a pull and re-create on the new tag:
 
 ```bash
+ARES_VERSION=<new-version> bash scripts/verify-images.sh   # verify the release you are moving to
+. ./.env
 docker rm -f ares-agent
-docker pull docker.io/assailai/ares-agent:<new-version>
-# re-run the docker run command from Getting started with the new tag (the volume is reused)
+# re-run the docker run command from Getting started with "$ARES_AGENT_DIGEST" (the volume is reused)
 ```
+
+Verify before you remove the running agent, not after: if the new release cannot be verified you
+still have the old one. The upgrade starts the digest cosign checked, for the same reason the
+install does, so a repointed release tag cannot turn an upgrade into a substitution.
 
 Or with Compose: re-run `ARES_VERSION=<new-version> bash scripts/verify-images.sh` to verify that
 release and rewrite `.env`, then `docker compose pull && docker compose up -d`.

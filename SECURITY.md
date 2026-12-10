@@ -60,8 +60,10 @@ The Ares Agent implements multiple layers of security:
 
 ### Install Integrity
 - Update integrity below begins once an updater is running, so the first image has to establish
-  it. All three documented install paths verify before anything starts: `scripts/bootstrap.sh`
-  does it itself, and Compose and Kubernetes go through `scripts/verify-images.sh`
+  it. All four documented install paths verify before anything starts, and all four start the
+  verified digest: `scripts/bootstrap.sh` does it itself, and docker run, Compose and Kubernetes
+  go through `scripts/verify-images.sh`. The same holds for the documented upgrade, which
+  verifies the release it is moving to before it removes the agent it is replacing
 - Verification is a digest-pinned cosign from Sigstore, never the `ares-updater` image: one of the
   two artifacts being checked must not be the thing that vouches for itself
 - What is started is the **digest** that was verified, not the tag it was found under. The
