@@ -181,3 +181,102 @@ def test_every_workflow_declares_its_permissions(workflow: Path) -> None:
     assert re.search(r"^\s*permissions:\s*$", text, re.M), (
         f"{workflow.name}: no permissions: block, so it runs with the repository default"
     )
+
+
+# --- what a signed image is allowed to be built from --------------------------------------------
+#
+# A `type=gha` cache namespace is shared by every job on the ref, and a cache write is authorised
+# by the job's own runtime credential rather than by its `permissions:` block. So any main-ref job,
+# including the test and e2e jobs, could record BuildKit layers that the signing build would then
+# import and sign. BuildKit trusts a record whose key matches the step, so the hash-locked installs
+# inside the Dockerfiles would simply not run. The release build therefore builds cold.
+
+_BUILD = Path(__file__).resolve().parent.parent / ".github/workflows/docker-build.yml"
+
+
+def _build_steps() -> list[dict]:
+    document = yaml.safe_load(_BUILD.read_text())
+    return [
+        step
+        for job in (document.get("jobs") or {}).values()
+        for step in job.get("steps") or []
+        if str(step.get("uses", "")).startswith("docker/build-push-action@")
+    ]
+
+
+def test_no_build_in_the_signing_workflow_reads_a_cache_on_a_release() -> None:
+    # given every build step in the workflow that pushes and signs
+    steps = _build_steps()
+    assert steps, "docker-build.yml runs no build-push-action any more"
+
+    # then none of them imports a cache unconditionally: the import is gated on this NOT being a
+    # push, and a release is additionally told to use no cache at all
+    for step in steps:
+        with_ = step.get("with") or {}
+        cache_from = str(with_.get("cache-from", ""))
+        assert "inputs.push" in cache_from, (
+            f"'{step.get('name')}' imports {cache_from!r} on every run, releases included"
+        )
+        assert str(with_.get("no-cache", "")) == "${{ inputs.push }}", (
+            f"'{step.get('name')}' does not build cold on a release"
+        )
+
+
+def test_the_release_build_exports_no_cache_either() -> None:
+    # A release that wrote the shared namespace would be publishing its own layers into the place
+    # the next release reads from, which is the same trust problem pointed the other way.
+    for step in _build_steps():
+        cache_to = str((step.get("with") or {}).get("cache-to", ""))
+        if cache_to:
+            assert "inputs.push" in cache_to, f"'{step.get('name')}' exports {cache_to!r} always"
+
+
+# --- and what the other main-ref jobs run -------------------------------------------------------
+
+
+def test_the_test_job_installs_from_a_hash_checked_lock() -> None:
+    # The tests run on main in the same cache namespace as the signing build, so an unhashed
+    # install here is a way for an upstream to run code beside it without a reviewed commit.
+    body = (Path(__file__).resolve().parent.parent / ".github/workflows/tests.yml").read_text()
+
+    assert "--require-hashes -r requirements-dev-lock.txt" in body, (
+        "tests.yml no longer installs from the hash-checked dev lock"
+    )
+    assert "pip install --upgrade pip" not in body, (
+        "tests.yml fetches a new pip from PyPI on every main-ref run, which is itself unpinned code"
+    )
+    assert "pip install -r requirements-dev.txt" not in body, (
+        "tests.yml still has an unhashed install of requirements-dev.txt"
+    )
+
+
+_E2E_SCRIPTS = sorted(
+    (Path(__file__).resolve().parent.parent / "scripts").glob("e2e_*.sh")
+)
+# e2e_updater.sh is a hand-run demo against alpine tags and is not wired into any workflow; the
+# two below are, by .github/workflows/e2e.yml.
+_E2E_IN_CI = {"e2e_self_update.sh", "e2e_autoupdate_k8s.sh"}
+
+
+# `name:tag` for the public bases these scripts pull, with the digest that should follow it.
+# Comments are stripped before the scan, so prose naming an image is not read as a pull.
+_PUBLIC_IMAGE = re.compile(
+    r"\b(registry|alpine|busybox):([A-Za-z0-9_][A-Za-z0-9_.-]*)(@sha256:[0-9a-f]{64})?"
+)
+
+
+def _code(path: Path) -> str:
+    return "\n".join(line.split("#", 1)[0] for line in path.read_text().splitlines())
+
+
+@pytest.mark.parametrize(
+    "script", [s for s in _E2E_SCRIPTS if s.name in _E2E_IN_CI], ids=lambda p: p.name
+)
+def test_every_public_image_an_e2e_run_pulls_is_pinned_by_digest(script: Path) -> None:
+    # given every public base the script names outside a comment
+    refs = _PUBLIC_IMAGE.findall(_code(script))
+
+    # then each carries a digest. These scripts run on main beside the signing job, so an image
+    # whose tag someone else can repoint is code arriving without a reviewed commit.
+    bare = [f"{name}:{tag}" for name, tag, digest in refs if not digest]
+    assert not bare, f"{script.name}: image(s) not pinned by digest: {sorted(set(bare))}"

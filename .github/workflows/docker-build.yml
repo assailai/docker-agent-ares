@@ -122,7 +122,11 @@ jobs:
           platforms: linux/amd64
           load: true
           tags: scan-target:local
-          cache-from: type=gha,scope=${{ matrix.dockerfile }}
+          # Same reasoning as the push build below: on a release this is what gets scanned, so it
+          # is built from the commit rather than from a cache, or the gate passes on bytes that
+          # are not the ones being shipped.
+          cache-from: ${{ inputs.push && '' || format('type=gha,scope={0}', matrix.dockerfile) }}
+          no-cache: ${{ inputs.push }}
 
       - name: Refuse a fixable High or Critical vulnerability
         env:
@@ -142,8 +146,17 @@ jobs:
           push: ${{ inputs.push }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha,scope=${{ matrix.dockerfile }}
-          cache-to: type=gha,mode=max,scope=${{ matrix.dockerfile }}
+          # NO CACHE ON A RELEASE, and this is the whole point. A `type=gha` namespace is shared
+          # by every job on the ref, and a cache write is authorised by the job's own runtime
+          # credential rather than by its `permissions:` block, so any main-ref job could record
+          # layers that this one would then import and sign. BuildKit trusts a record whose key
+          # matches, so the hash-locked installs in the Dockerfiles would simply not run. A
+          # release therefore builds cold: the bytes that are pushed and signed come from the
+          # reviewed commit and from inputs pinned by digest or hash, and nothing else.
+          # Pull requests keep the cache; nothing they produce is pushed or signed.
+          cache-from: ${{ inputs.push && '' || format('type=gha,scope={0}', matrix.dockerfile) }}
+          cache-to: ${{ inputs.push && '' || format('type=gha,mode=max,scope={0}', matrix.dockerfile) }}
+          no-cache: ${{ inputs.push }}
 
       # keyless (OIDC) signing so the companion updater can cosign-verify the target before it
       # applies an update. Sign the manifest by digest, which covers every tag pointing at it.

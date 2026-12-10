@@ -40,14 +40,18 @@ jobs:
         with:
           python-version: '3.12'   # matches Dockerfile's python:3.12-alpine
           cache: pip
-          cache-dependency-path: |
-            requirements.txt
-            requirements-dev.txt
+          cache-dependency-path: requirements-dev-lock.txt
 
+      # FROM THE LOCK, WITH HASHES, AND WITHOUT FETCHING A NEW PIP FIRST. This job runs on main
+      # and shares an Actions cache namespace with the job that signs the release images, and a
+      # cache write is authorised by the job's own credential rather than by the `permissions:`
+      # block above. So whoever published a new version of anything this install resolved could
+      # run code here and record layers the signing build would import. The release build no
+      # longer reads that cache, and this is the other half: nothing new runs on a main-ref
+      # runner without a reviewed commit. The runner's own pip comes with the image rather than
+      # from PyPI on every run, which is why the upgrade is gone.
       - name: Install dependencies
-        run: |
-          python -m pip install --upgrade pip
-          pip install -r requirements-dev.txt
+        run: pip install --require-hashes -r requirements-dev-lock.txt
 
       - name: Run tests
         run: pytest -q
