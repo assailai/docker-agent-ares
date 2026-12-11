@@ -43,13 +43,9 @@ jobs:
           cache-dependency-path: requirements-dev-lock.txt
 
       # FROM THE LOCK, WITH HASHES, AND WITHOUT FETCHING A NEW PIP FIRST. This job runs on main
-      # and shares an Actions cache namespace with the job that signs the release images, and a
-      # cache write is authorised by the job's own credential rather than by the `permissions:`
-      # block above. So whoever published a new version of anything this install resolved could
-      # run code here and record layers the signing build would import. The release build no
-      # longer reads that cache, and this is the other half: nothing new runs on a main-ref
-      # runner without a reviewed commit. The runner's own pip comes with the image rather than
-      # from PyPI on every run, which is why the upgrade is gone.
+      # beside the one that signs the release images, and shares its Actions cache namespace; see
+      # Release Integrity in SECURITY.md for why that makes an unhashed install here a way into a
+      # signed image. The runner's own pip is why the upgrade is gone.
       - name: Install dependencies
         run: pip install --require-hashes -r requirements-dev-lock.txt
 
@@ -78,4 +74,8 @@ jobs:
 
       - name: Read the Windows roots the way the installer does
         shell: wsl-bash {0}
+        env:
+          # the runner is elevated, so a Root store it cannot write is a result rather than a
+          # limitation of the machine: fail instead of skipping the checks and reporting green
+          E2E_REQUIRE_ROOT_CHECKS: "1"
         run: bash scripts/e2e_windows_roots.sh
