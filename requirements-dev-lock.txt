@@ -4,11 +4,8 @@
 #     -c requirements-lock.txt -o requirements-dev-lock.txt requirements-dev.txt
 #
 # THE TEST ENVIRONMENT IS PINNED TOO, AND THE REASON IS NOT THAT IT SHIPS. It does not. It runs on
-# a main-ref runner that shares one Actions cache namespace with the job that builds, pushes and
-# signs the release images, and a cache write is authorised by the job's own credential rather
-# than by its permissions block. So an unhashed install here was a way for whoever publishes a new
-# version of any package it resolved to put layers into a signed image. The release build no
-# longer reads that cache, and this closes the other half.
+# a main-ref runner beside the job that builds, pushes and signs the release images; see Release
+# Integrity in SECURITY.md for what that shared runner buys an unhashed install.
 #
 # -c requirements-lock.txt so the suite runs on the versions the images carry. Without it the
 # resolver is free to pick a newer transitive release for the tests than the one that ships, and

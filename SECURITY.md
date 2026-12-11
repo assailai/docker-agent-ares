@@ -87,6 +87,17 @@ The Ares Agent implements multiple layers of security:
 - Every third-party action is pinned by commit, and so is every container those actions run on the
   signing runner — the QEMU emulator it runs `--privileged` and the BuildKit builder that produces
   the bytes being signed. An action pinned by commit whose image floats pins nothing
+- A release build reads no shared BuildKit cache, and writes none. A `type=gha` cache namespace is
+  shared by every job on the ref, and a cache write is authorised by the job's own runtime
+  credential rather than by its `permissions:` block, so any job on a `main` ref could record
+  layers the signing build would import and sign - and BuildKit trusts a record whose key matches,
+  so the hash-locked installs in the Dockerfiles would simply not run. Pull request builds keep the
+  cache; nothing they produce is pushed or signed. The other half of the same property is that
+  every job on a `main` ref installs from a hash-checked lock, so nothing new runs beside the
+  signing job without a reviewed commit
+- The image that is signed is the image that passed the vulnerability gate. The scan build on a
+  release is a cold build from the commit, and the push build reuses that builder's own layers
+  rather than resolving the Dockerfile's packages a second time
 - A ruleset refuses updates and deletions of `v*` tags, so a release tag names one commit
   permanently once it exists. Creation is not restricted at the ref, and cannot be: GitHub will
   not accept the Actions app as a bypass actor, so the rule would stop the release workflow

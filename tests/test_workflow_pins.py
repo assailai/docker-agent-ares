@@ -185,11 +185,8 @@ def test_every_workflow_declares_its_permissions(workflow: Path) -> None:
 
 # --- what a signed image is allowed to be built from --------------------------------------------
 #
-# A `type=gha` cache namespace is shared by every job on the ref, and a cache write is authorised
-# by the job's own runtime credential rather than by its `permissions:` block. So any main-ref job,
-# including the test and e2e jobs, could record BuildKit layers that the signing build would then
-# import and sign. BuildKit trusts a record whose key matches the step, so the hash-locked installs
-# inside the Dockerfiles would simply not run. The release build therefore builds cold.
+# A release reads no shared cache and writes none, and installs only from hash-checked locks. Why
+# a `type=gha` namespace is not the signing job's alone is in Release Integrity in SECURITY.md.
 
 _BUILD = Path(__file__).resolve().parent.parent / ".github/workflows/docker-build.yml"
 
@@ -204,51 +201,219 @@ def _build_steps() -> list[dict]:
     ]
 
 
-def test_no_build_in_the_signing_workflow_reads_a_cache_on_a_release() -> None:
+# These inputs are GitHub expressions, so asking what one SAYS is the wrong question: two
+# spellings that behave identically would disagree, and `inputs.push && '' || <cache>` reads
+# exactly like a gate while handing back the cache on the run it was written to keep away from
+# one (`a && b || c` yields c whenever b is falsy, and an empty string is). So the tests below
+# evaluate the expression for a release and for a pull request and look at the answer.
+
+_TOKEN = re.compile(
+    r"\s*(?:(?P<string>'(?:[^']|'')*')"
+    r"|(?P<op>&&|\|\||==|!=|[!(),])"
+    r"|(?P<name>[A-Za-z_][A-Za-z0-9_.-]*))"
+)
+
+
+def _tokenize(text: str) -> list[tuple[str, str]]:
+    tokens, at = [], 0
+    while at < len(text):
+        found = _TOKEN.match(text, at)
+        if not found:
+            assert not text[at:].strip(), f"cannot read {text[at:]!r}"
+            break
+        at = found.end()
+        kind = next(k for k in ("string", "op", "name") if found.group(k) is not None)
+        tokens.append((kind, found.group(kind)))
+    return tokens
+
+
+def _truthy(value: object) -> bool:
+    """GitHub's falsy set: false, 0, the empty string and null."""
+    return value not in (False, 0, "", None)
+
+
+def _as_input(value: object) -> str:
+    """What an action actually receives once GitHub has substituted the expression."""
+    if value is True:
+        return "true"
+    if value is False:
+        return "false"
+    if value is None:
+        return ""
+    return str(value)
+
+
+class _Reader:
+    """The slice of GitHub's expression language these workflow inputs use."""
+
+    def __init__(self, tokens: list[tuple[str, str]], context: dict) -> None:
+        self.tokens, self.at, self.context = tokens, 0, context
+
+    def _peek(self) -> str | None:
+        return self.tokens[self.at][1] if self.at < len(self.tokens) else None
+
+    def _take(self, expected: str | None = None) -> tuple[str, str]:
+        assert self.at < len(self.tokens), f"expression ends early, wanted {expected!r}"
+        kind, text = self.tokens[self.at]
+        assert expected is None or text == expected, f"wanted {expected!r}, found {text!r}"
+        self.at += 1
+        return kind, text
+
+    def disjunction(self) -> object:
+        left = self.conjunction()
+        while self._peek() == "||":
+            self._take()
+            right = self.conjunction()
+            left = left if _truthy(left) else right
+        return left
+
+    def conjunction(self) -> object:
+        left = self.comparison()
+        while self._peek() == "&&":
+            self._take()
+            right = self.comparison()
+            left = right if _truthy(left) else left
+        return left
+
+    def comparison(self) -> object:
+        left = self.unary()
+        while self._peek() in ("==", "!="):
+            _, operator = self._take()
+            right = self.unary()
+            left = (left == right) if operator == "==" else (left != right)
+        return left
+
+    def unary(self) -> object:
+        if self._peek() == "!":
+            self._take()
+            return not _truthy(self.unary())
+        return self.primary()
+
+    def primary(self) -> object:
+        kind, text = self._take()
+        if kind == "string":
+            return text[1:-1].replace("''", "'")
+        if text == "(":
+            inner = self.disjunction()
+            self._take(")")
+            return inner
+        assert kind == "name", f"unexpected {text!r}"
+        if text in ("true", "false", "null"):
+            return {"true": True, "false": False, "null": None}[text]
+        if self._peek() == "(":
+            return self.call(text)
+        value = self.context
+        for part in text.split("."):
+            assert isinstance(value, dict) and part in value, f"no {text!r} in this context"
+            value = value[part]
+        return value
+
+    def call(self, name: str) -> object:
+        self._take("(")
+        arguments: list[object] = []
+        if self._peek() != ")":
+            arguments.append(self.disjunction())
+            while self._peek() == ",":
+                self._take()
+                arguments.append(self.disjunction())
+        self._take(")")
+        assert name == "format", f"this reader knows no function {name!r}"
+        template, rest = str(arguments[0]), arguments[1:]
+        return re.sub(r"\{(\d+)\}", lambda m: _as_input(rest[int(m.group(1))]), template)
+
+
+def _resolve(value: object, context: dict) -> str:
+    """A workflow input after GitHub has substituted every `${{ }}` in it."""
+
+    def one(found: re.Match[str]) -> str:
+        reader = _Reader(_tokenize(found.group(1)), context)
+        answer = reader.disjunction()
+        assert reader.at == len(reader.tokens), f"trailing tokens in {found.group(1)!r}"
+        return _as_input(answer)
+
+    return re.sub(r"\$\{\{(.*?)\}\}", one, _as_input(value), flags=re.S)
+
+
+def _a_build(*, push: bool, dockerfile: str = "Dockerfile") -> dict:
+    return {"inputs": {"push": push}, "matrix": {"dockerfile": dockerfile}}
+
+
+@pytest.mark.parametrize(
+    ("expression", "expected"),
+    [
+        # the trap the cache gate has to avoid, written the way it would be written
+        ("${{ inputs.push && '' || 'cache' }}", "cache"),
+        ("${{ !inputs.push && 'cache' || '' }}", ""),
+        # an equivalent spelling has to give the equivalent answer, or these tests are pinning
+        # prose rather than behaviour
+        ("${{ inputs.push == false && 'cache' || '' }}", ""),
+        ("${{ inputs.push }}", "true"),
+        ("${{ format('type=gha,scope={0}', matrix.dockerfile) }}", "type=gha,scope=Dockerfile"),
+    ],
+)
+def test_the_expression_reader_matches_githubs_own_rules(expression: str, expected: str) -> None:
+    # given a release build, when each expression is resolved the way Actions would resolve it
+    # then the answer is GitHub's, including `a && b || c` handing back c for a falsy b
+    assert _resolve(expression, _a_build(push=True)) == expected
+
+
+@pytest.mark.parametrize("key", ["cache-from", "cache-to"])
+def test_a_release_neither_reads_nor_writes_the_shared_cache(key: str) -> None:
     # given every build step in the workflow that pushes and signs
     steps = _build_steps()
     assert steps, "docker-build.yml runs no build-push-action any more"
 
-    # then none of them imports a cache unconditionally: the import is gated on this NOT being a
-    # push, and a release is additionally told to use no cache at all
+    # then on a release the setting resolves to nothing at all, whichever way it is spelled
     for step in steps:
-        with_ = step.get("with") or {}
-        cache_from = str(with_.get("cache-from", ""))
-        assert "inputs.push" in cache_from, (
-            f"'{step.get('name')}' imports {cache_from!r} on every run, releases included"
+        value = (step.get("with") or {}).get(key)
+        if value is None:
+            continue
+        resolved = _resolve(value, _a_build(push=True))
+        assert resolved == "", (
+            f"'{step.get('name')}' resolves {key} to {resolved!r} on a release"
         )
-        assert str(with_.get("no-cache", "")) == "${{ inputs.push }}", (
-            f"'{step.get('name')}' does not build cold on a release"
+
+
+@pytest.mark.parametrize("key", ["cache-from", "cache-to"])
+def test_a_pull_request_build_still_gets_its_cache(key: str) -> None:
+    # An expression that resolved to nothing on BOTH branches would pass the test above while
+    # quietly costing every pull request a cold build, so the gate has to be shown to be a gate.
+    for step in _build_steps():
+        value = (step.get("with") or {}).get(key)
+        if value is None:
+            continue
+        resolved = _resolve(value, _a_build(push=False, dockerfile="Dockerfile.updater"))
+        assert resolved.startswith("type=gha"), f"'{step.get('name')}' resolves {key} to nothing"
+        assert "scope=Dockerfile.updater" in resolved, (
+            f"'{step.get('name')}' shares one cache scope between the two images: {resolved!r}"
         )
 
 
-def test_the_release_build_exports_no_cache_either() -> None:
-    # A release that wrote the shared namespace would be publishing its own layers into the place
-    # the next release reads from, which is the same trust problem pointed the other way.
-    for step in _build_steps():
-        cache_to = str((step.get("with") or {}).get("cache-to", ""))
-        if cache_to:
-            assert "inputs.push" in cache_to, f"'{step.get('name')}' exports {cache_to!r} always"
+def _builds_cold(step: dict, *, push: bool) -> bool:
+    # the action reads `no-cache` as a boolean input, so only a literal "true" turns it on; an
+    # absent setting, "false" and an expression resolving to nothing all leave the cache in play
+    return _resolve((step.get("with") or {}).get("no-cache", False), _a_build(push=push)) == "true"
 
 
-def test_the_cache_gate_does_not_hinge_on_an_empty_string() -> None:
-    # `a && b || c` hands back c whenever b is falsy, and an empty string is falsy. So
-    # `inputs.push && '' || <cache>` yields the cache on a release, the exact run it was written
-    # to keep away from one. Put the cache on the branch taken when this is NOT a push and the
-    # expression reads the same and is right whichever way that operator is defined.
-    for step in _build_steps():
-        with_ = step.get("with") or {}
-        for key in ("cache-from", "cache-to"):
-            expression = str(with_.get(key, ""))
-            if not expression:
-                continue
-            assert "inputs.push && ''" not in expression, (
-                f"'{step.get('name')}' gates {key} on an empty string, so a release imports or "
-                f"exports the cache after all: {expression!r}"
-            )
-            assert "!inputs.push &&" in expression, (
-                f"'{step.get('name')}' does not hang {key} off NOT being a push: {expression!r}"
-            )
+def test_a_release_scans_a_cold_build_and_signs_the_layers_it_scanned() -> None:
+    # given the two builds the job runs, told apart by what they do rather than by their names
+    steps = _build_steps()
+    scanned = [step for step in steps if (step.get("with") or {}).get("load")]
+    published = [step for step in steps if "push" in (step.get("with") or {})]
+    assert len(scanned) == 1 and len(published) == 1, [step.get("name") for step in steps]
+
+    # then the scanned image is built from the commit rather than from a shared cache
+    assert _builds_cold(scanned[0], push=True), (
+        "the image the vulnerability gate reads is assembled from a cache on a release"
+    )
+
+    # and the published one is NOT a second cold build: it reuses the builder's own layers from
+    # the scan above. Both Dockerfiles `apk add` without a pinned index, so a second cold build
+    # can resolve different packages, and the gate would then pass on bytes that are not signed
+    assert not _builds_cold(published[0], push=True), (
+        "the published build resolves its packages again, so the image that is signed need not be "
+        "the image that passed the gate"
+    )
 
 
 # --- and what the other main-ref jobs run -------------------------------------------------------

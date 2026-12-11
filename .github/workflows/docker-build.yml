@@ -51,17 +51,10 @@ jobs:
             image: assailai/ares-updater
 
     steps:
-      # `on: workflow_call` in a public repository means ANY repository can call this, and every
-      # context a called workflow runs in is the caller's: its `github.ref`, its `release`
-      # environment, its secrets, its checkout. The only thing that stays ours is the SAN Fulcio
-      # writes, which names this file. So a stranger could build their own Dockerfile, push it to
-      # the ares repositories with a registry token they had stolen, and have it signed under the
-      # one identity the whole fleet trusts, without ever touching this repository.
-      #
-      # `github.repository` is the caller's, which is exactly what has to be checked, and this is
-      # the first step so the job stops before the checkout, before the registry login, and before
-      # any action asks for the OIDC token. It does not consult `push`: a build that signs nothing
-      # still gets a token, and a token is the thing worth stealing.
+      # `on: workflow_call` in a public repository lets ANY repository call this, with its own ref,
+      # secrets and checkout; the only thing that stays ours is the SAN Fulcio writes.
+      # `github.repository` is the caller's, so it is what has to be checked, and first: before the
+      # checkout, the registry login and any OIDC token. A build that signs nothing still gets one.
       - name: Refuse to run for another repository
         if: github.repository != 'assailai/docker-agent-ares'
         run: |
@@ -139,9 +132,9 @@ jobs:
           platforms: linux/amd64
           load: true
           tags: scan-target:local
-          # Same reasoning as the push build below: on a release this is what gets scanned, so it
-          # is built from the commit rather than from a cache, or the gate passes on bytes that
-          # are not the ones being shipped.
+          # On a release this is THE cold build: it resolves the Dockerfile's packages from the
+          # commit, and the push build below reuses these layers, so the bytes the gate passes are
+          # the bytes that get signed. See Release Integrity in SECURITY.md.
           cache-from: ${{ !inputs.push && format('type=gha,scope={0}', matrix.dockerfile) || '' }}
           no-cache: ${{ inputs.push }}
 
@@ -163,22 +156,15 @@ jobs:
           push: ${{ inputs.push }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
-          # The cache hangs off NOT being a push, rather than off `inputs.push && ''`: that form
-          # hands back the right-hand value whenever the middle one is falsy, and an empty string
-          # is, so it would have turned the cache back on for exactly the run it is meant to keep
-          # away from one.
+          # NO SHARED CACHE ON A RELEASE: both ends hang off NOT being a push. Why a `type=gha`
+          # namespace is not this job's alone is in Release Integrity in SECURITY.md.
           #
-          # NO CACHE ON A RELEASE, and this is the whole point. A `type=gha` namespace is shared
-          # by every job on the ref, and a cache write is authorised by the job's own runtime
-          # credential rather than by its `permissions:` block, so any main-ref job could record
-          # layers that this one would then import and sign. BuildKit trusts a record whose key
-          # matches, so the hash-locked installs in the Dockerfiles would simply not run. A
-          # release therefore builds cold: the bytes that are pushed and signed come from the
-          # reviewed commit and from inputs pinned by digest or hash, and nothing else.
-          # Pull requests keep the cache; nothing they produce is pushed or signed.
+          # `no-cache` is deliberately absent. The builder's local layers are the cold scan build's,
+          # from this job and this commit, and reusing them is what keeps the signed image the one
+          # the vulnerability gate passed: both Dockerfiles `apk add` without a pinned index, so a
+          # second cold build here could resolve different packages from the ones just scanned.
           cache-from: ${{ !inputs.push && format('type=gha,scope={0}', matrix.dockerfile) || '' }}
           cache-to: ${{ !inputs.push && format('type=gha,mode=max,scope={0}', matrix.dockerfile) || '' }}
-          no-cache: ${{ inputs.push }}
 
       # keyless (OIDC) signing so the companion updater can cosign-verify the target before it
       # applies an update. Sign the manifest by digest, which covers every tag pointing at it.
