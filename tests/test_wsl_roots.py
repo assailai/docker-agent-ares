@@ -22,6 +22,7 @@ from pathlib import Path
 from typing import NamedTuple
 
 import pytest
+import yaml
 
 from agent import tlsconf as agent_tlsconf
 from updater import tlsconf as updater_tlsconf
@@ -29,6 +30,8 @@ from updater import tlsconf as updater_tlsconf
 _REPO = Path(__file__).resolve().parents[1]
 BOOTSTRAP = _REPO / "scripts" / "bootstrap.sh"
 VERIFY = _REPO / "scripts" / "verify-images.sh"
+ROOTS_E2E = _REPO / "scripts" / "e2e_windows_roots.sh"
+TESTS_WORKFLOW = _REPO / ".github/workflows/tests.yml"
 BASH = shutil.which("bash") or "/bin/bash"
 
 _AGENT_DIGEST = "sha256:" + "a" * 64
@@ -124,6 +127,7 @@ def _verify_on(
             "verify_image",
             "windows_roots_pem",
             "seed_ca_volume",
+            "store_windows_roots",
             "adopt_windows_roots",
             "verify_images",
         )
@@ -282,6 +286,24 @@ def test_wsl_without_powershell_says_so_and_fails_as_before(tmp_path: Path) -> N
     assert not any(call.startswith(("volume", "create", "cp")) for call in install.calls)
 
 
+def test_a_windows_that_trusts_nothing_says_that_rather_than_blaming_the_read(
+    tmp_path: Path,
+) -> None:
+    # given WSL behind an inspecting proxy, and a Windows that answers with no root it accepts for
+    # TLS server authentication - which is what revoking the proxy's root looks like
+    install = _verify_on(tmp_path, windows_roots="")
+
+    # then that is what the operator is told. It used to read as "could not be read", which sends
+    # someone to look at WSL interop for a machine that is answering perfectly well
+    assert install.status == 1
+    assert (
+        "WARN This network inspects TLS, and Windows trusts no root for TLS server authentication."
+        in install.output
+    )
+    assert len(_cosign_runs(install)) == 1
+    assert f"ERROR cosign: {_UNTRUSTED}" in install.output
+
+
 def test_an_engine_that_will_not_store_the_roots_is_not_retried(tmp_path: Path) -> None:
     # given WSL behind an inspecting proxy, on an engine that refuses to create the roots volume
     install = _verify_on(tmp_path, engine_stores_roots=False)
@@ -388,7 +410,13 @@ def _resync_on(
         stub.chmod(0o755)
 
     functions = "\n".join(
-        _function(name) for name in ("windows_roots_pem", "seed_ca_volume", "resync_windows_roots")
+        _function(name)
+        for name in (
+            "windows_roots_pem",
+            "seed_ca_volume",
+            "store_windows_roots",
+            "resync_windows_roots",
+        )
     )
     harness = f"""
 set -euo pipefail
@@ -488,6 +516,27 @@ def test_roots_windows_no_longer_reports_are_dropped_rather_than_kept(tmp_path: 
     )
 
 
+def test_a_windows_that_cannot_be_asked_keeps_the_stored_copy_and_says_which_it_is(
+    tmp_path: Path,
+) -> None:
+    # given a re-install where Windows cannot be reached at all: WSL interop off, or a read that
+    # ran past its timeout, which is what a slow PowerShell behind an inspecting proxy looks like
+    resync = _resync_on(tmp_path, windows_roots=None)
+
+    # then the stored copy is LEFT ALONE rather than emptied. Wiping it here would turn a slow
+    # read into a failed verification, and it is not a revocation
+    assert resync.status == 0, resync.output
+    assert resync.calls == ["volume inspect ares-agent-ca"]
+    assert resync.seeded == ""
+
+    # and the operator is told what actually happened, not that Windows trusts nothing
+    assert (
+        "WARN Windows could not be asked which roots it trusts, so the stored copy is still the "
+        "one an earlier install took." in resync.output
+    )
+    assert "reports no roots" not in resync.output
+
+
 def test_an_engine_that_will_not_rewrite_the_volume_says_so_and_the_install_goes_on(
     tmp_path: Path,
 ) -> None:
@@ -501,6 +550,20 @@ def test_an_engine_that_will_not_rewrite_the_volume_says_so_and_the_install_goes
         "WARN The engine would not rewrite the ares-agent-ca volume, so it still holds the roots "
         "an earlier install stored." in resync.output
     )
+
+
+def test_both_callers_read_and_store_the_roots_through_the_same_function() -> None:
+    # given the two places that put the roots Windows trusts into the volume
+    adopt = _function("adopt_windows_roots")
+    resync = _function("resync_windows_roots")
+
+    # then neither reads or writes them itself: a second copy of the read-mktemp-chmod-seed
+    # sequence is how the two came to disagree about what an unreadable Windows means
+    for name, body in (("adopt_windows_roots", adopt), ("resync_windows_roots", resync)):
+        assert "store_windows_roots" in body, f"{name} no longer goes through store_windows_roots"
+        assert "windows_roots_pem" not in body, f"{name} reads Windows itself again"
+        assert "seed_ca_volume" not in body, f"{name} writes the volume itself again"
+        assert "mktemp" not in body, f"{name} builds the PEM itself again"
 
 
 def test_windows_own_verdict_decides_what_is_exported() -> None:
@@ -518,3 +581,79 @@ def test_windows_own_verdict_decides_what_is_exported() -> None:
     assert "-not $distrusted.Contains(" in script
     # one certificate in both LocalMachine and CurrentUser is exported once
     assert "Sort-Object -Property Thumbprint -Unique" in script
+
+
+# --- and the end-to-end check that runs on a real Windows ---------------------------------------
+#
+# Only a real Windows with WSL can say whether the PowerShell above survives interop and whether
+# the chain engine answers the way the installer assumes. The job that runs it is therefore the
+# only thing standing behind the whole export, which makes "it reported green without running"
+# the one outcome that must not be possible there.
+
+
+def _no_root_checks(tmp_path: Path, *, required: bool) -> subprocess.CompletedProcess[str]:
+    """Run the e2e's own give-up path, with the switch on or off."""
+    ps_err = tmp_path / "ps-err"
+    ps_err.write_text("Access is denied.\n")
+    harness = f"""
+set -euo pipefail
+ps_err={shlex.quote(str(ps_err))}
+REQUIRE_ROOT_CHECKS={1 if required else 0}
+{_function("no_root_checks", ROOTS_E2E)}
+no_root_checks "Windows would not install a test root"
+echo "THE CHECKS RAN"
+"""
+    return subprocess.run(
+        [BASH, "-c", harness], capture_output=True, text=True, env={"PATH": "/usr/bin:/bin"},
+        timeout=30,
+    )
+
+
+def test_a_runner_that_cannot_write_the_root_store_fails_the_job(tmp_path: Path) -> None:
+    # given CI, where the runner is elevated, so a Root store it cannot write is a result
+    done = _no_root_checks(tmp_path, required=True)
+
+    # then the job fails. It used to print PASS and exit 0 in exactly the setup these checks are
+    # for, which is a green build that tested nothing
+    assert done.returncode == 1, done.stdout + done.stderr
+    assert "FAIL" in done.stdout
+    assert "THE CHECKS RAN" not in done.stdout
+
+
+def test_running_it_by_hand_without_rights_says_what_did_not_run(tmp_path: Path) -> None:
+    # given a developer's unprivileged Windows, where the read-and-load half is still worth having
+    done = _no_root_checks(tmp_path, required=False)
+
+    # then it stops without failing, and without claiming to have passed
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert "The Root-store checks did NOT run" in done.stdout
+    assert "PASS" not in done.stdout
+    assert "Access is denied." in done.stdout, "what Windows said is not reported"
+    assert "THE CHECKS RAN" not in done.stdout
+
+
+def test_ci_requires_the_root_store_checks() -> None:
+    # given the workflow step that runs the e2e
+    document = yaml.safe_load(TESTS_WORKFLOW.read_text())
+    steps = [
+        step
+        for job in document["jobs"].values()
+        for step in job.get("steps") or []
+        if "e2e_windows_roots.sh" in str(step.get("run", ""))
+    ]
+    assert len(steps) == 1, "tests.yml no longer runs scripts/e2e_windows_roots.sh exactly once"
+
+    # then it turns the switch on, so a skipped Root-store check is a red build rather than a
+    # green one nobody reads
+    assert str((steps[0].get("env") or {}).get("E2E_REQUIRE_ROOT_CHECKS")) == "1"
+
+
+def test_the_e2e_defines_no_function_that_shadows_a_core_utility() -> None:
+    # given the shell functions the script defines
+    defined = set(re.findall(r"^([a-z_][a-z0-9_]*)\(\) \{", ROOTS_E2E.read_text(), re.M))
+    assert defined, "the e2e defines no functions any more"
+
+    # then none of them takes a name the script would otherwise run from PATH: `ps` here shadowed
+    # /bin/ps for everything the script calls after it
+    shadowed = {name for name in defined if shutil.which(name)}
+    assert not shadowed, f"{sorted(shadowed)} shadow a program on PATH"

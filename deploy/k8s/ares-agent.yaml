@@ -200,13 +200,10 @@ spec:
         - name: data
           persistentVolumeClaim:
             claimName: ares-agent-data
-        # Scratch space, because readOnlyRootFilesystem leaves none. ONE PER CONTAINER, and that
-        # is the whole point: the updater's HOME is /tmp, so cosign's Sigstore cache, its docker
-        # config, the merged CA bundle and Python's user site directory all live under it. Sharing
-        # one emptyDir let the unprivileged agent write every one of those, and a .pth file there
-        # runs as root in the updater on its next start. The agent is the half that parses what
-        # the scanned network sends back; the updater is the half holding a token that can patch
-        # this Deployment. They share nothing writable, and /data is read-only to the updater.
+        # Scratch space, because readOnlyRootFilesystem leaves none. ONE PER CONTAINER: the
+        # updater's HOME is /tmp, so a shared emptyDir let the target-facing agent write cosign's
+        # cache and Python's user site directory for the half that runs as root with a token able
+        # to patch this Deployment.
         - name: agent-tmp
           emptyDir: {}
         - name: updater-tmp

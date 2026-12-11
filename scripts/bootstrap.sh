@@ -59,26 +59,23 @@ COSIGN_SOURCE_REF="refs/heads/main"
 EXTRA_CA_MOUNT="/certs"
 # the volume holding them, set by adopt_windows_roots once a check has needed them; empty otherwise.
 EXTRA_CA_VOLUME=""
+# what the last store_windows_roots did: stored | none | unreadable | refused.
+WINDOWS_ROOTS_STATUS=""
 CA_VOLUME_NAME="ares-agent-ca"
 CA_FILE_NAME="windows-roots.pem"
 # Windows PowerShell, for a WSL distro that does not put Windows' directories on its PATH.
 WINDOWS_POWERSHELL="/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe"
 # reading the store takes a second or two; past this, something is wrong and the install says so.
 WINDOWS_ROOTS_TIMEOUT=60
-# Every root Windows trusts for TLS server authentication, as PEM. A root Windows keeps for another
-# purpose only (code signing, e-mail) stays out, as the RHEL e-mail and code-signing extracts do on
-# Linux. It runs as a single line, and holds no double quote, because WSL hands each argument to
-# Windows as one quoted string.
+# Every root Windows trusts for TLS server authentication, as PEM. It runs as a single line, and
+# holds no double quote, because WSL hands each argument to Windows as one quoted string.
 #
-# BEING IN A Root STORE IS NOT THE SAME AS BEING TRUSTED, and reading it that way is how a root
-# Windows had been told to distrust became an unconditional anchor for the agent's TLS. Two ways
-# that happens: the thumbprint is also in a Disallowed store, or an administrator disabled every
-# purpose on it, which Windows records as an empty usage list and the old filter read as "no
-# restriction". Both are now answered the only way that cannot drift from what Windows itself
-# would do: the Disallowed stores are read and subtracted, and each surviving root is put through
-# Windows' own chain engine with server authentication as the application policy. A root that
-# Windows would not accept as a server-auth anchor for this user, right now, does not come out.
-# That also drops an expired root, which is correct: it is no anchor either.
+# BEING IN A Root STORE IS NOT THE SAME AS BEING TRUSTED: a root the machine distrusts, or one
+# whose purposes an administrator disabled, used to come out with the rest and become an
+# unconditional anchor. Each root now goes through Windows' own chain engine with server
+# authentication as the application policy, which is the verdict Windows gives a browser and so
+# cannot drift from it. Subtracting the Disallowed stores first is belt and braces: the chain
+# engine answers ExplicitDistrust for those on its own.
 WINDOWS_ROOTS_PS="$(cat <<'PS'
 $serverAuth = '1.3.6.1.5.5.7.3.1';
 $distrusted = New-Object 'System.Collections.Generic.HashSet[string]';
@@ -543,66 +540,78 @@ windows_roots_pem() {
 # there whenever the engine restarts the agent, while a file in the distro is only there while
 # the distro runs.
 adopt_windows_roots() {
-    local report="$1" roots pem stored=0
+    local report="$1"
     [ "$PLATFORM" = "wsl" ] || return 1
     [ -z "$EXTRA_CA_VOLUME" ] || return 1
     case "$report" in
         *"signed by unknown authority"*) ;;
         *) return 1 ;;
     esac
-    roots="$(windows_roots_pem)" || roots=""
-    if ! grep -q -e '-----BEGIN CERTIFICATE-----' <<<"$roots"; then
-        warn "This network inspects TLS, and the root certificates Windows trusts could not be read."
-        return 1
-    fi
-    pem="$(mktemp)"
-    printf '%s\n' "$roots" > "$pem"
-    # the agent runs unprivileged, and these are public certificates
-    chmod 644 "$pem"
-    seed_ca_volume "$pem" || stored=$?
-    rm -f "$pem"
-    if [ "$stored" -ne 0 ]; then
-        warn "This network inspects TLS, and the engine would not store the roots Windows trusts in the $CA_VOLUME_NAME volume."
+    if ! store_windows_roots; then
+        case "$WINDOWS_ROOTS_STATUS" in
+            unreadable) warn "This network inspects TLS, and the root certificates Windows trusts could not be read." ;;
+            none) warn "This network inspects TLS, and Windows trusts no root for TLS server authentication." ;;
+            *) warn "This network inspects TLS, and the engine would not store the roots Windows trusts in the $CA_VOLUME_NAME volume." ;;
+        esac
         return 1
     fi
     EXTRA_CA_VOLUME="$CA_VOLUME_NAME"
     info "This network inspects TLS. Checking again with the root certificates Windows trusts."
 }
 
-# ── AND A SNAPSHOT IS ONLY RIGHT ON THE DAY IT WAS TAKEN ─────────────────────────────────────
-#
-# What adopt_windows_roots stores is a copy of the Windows stores at install time, kept in a named
-# volume. Windows can distrust one of those roots the next day and nothing here would notice: the
-# volume is rewritten only when a later install again fails a check on an untrusted certificate,
-# and the updater copies the old mount list onto every agent it recreates. So a root the customer
-# revoked stayed an anchor for as long as the deployment ran.
-#
-# Every install now rewrites the volume from the stores as they are at that moment, before
-# anything is verified, whether or not a check is going to fail. That makes re-running the
-# installer the action that propagates a revocation, which is bounded, is the operator's to take,
-# and does not depend on verification failing first. An install that turns out not to need extra
-# roots leaves the volume unmounted, so what it holds stops being trusted either way.
-#
-# A read that comes back empty REPLACES what is there rather than leaving it: keeping the old copy
-# is keeping exactly the trust this exists to drop. The install then says so, and the verification
-# that follows fails loudly if those roots were the reason it used to pass.
+# A SNAPSHOT IS ONLY RIGHT ON THE DAY IT WAS TAKEN. The stored copy used to be rewritten only when
+# a later install again failed a check on an untrusted certificate, so a root the customer revoked
+# stayed an anchor for as long as the deployment ran. Every install now rewrites it first, which
+# makes re-running the installer the bounded operator action that propagates a revocation. Each
+# outcome gets its own line, because "Windows trusts nothing" and "Windows could not be asked"
+# send an operator to very different places.
 resync_windows_roots() {
-    local roots pem
     [ "$PLATFORM" = "wsl" ] || return 0
     "$RUNTIME" volume inspect "$CA_VOLUME_NAME" >/dev/null 2>&1 || return 0
     step "Re-reading the root certificates Windows trusts"
-    roots="$(windows_roots_pem)" || roots=""
+    store_windows_roots || true
+    case "$WINDOWS_ROOTS_STATUS" in
+        stored) info "Replaced the stored copy with the roots Windows trusts today." ;;
+        none) warn "Windows reports no roots for TLS server authentication, so the stored copy now holds none." ;;
+        unreadable) warn "Windows could not be asked which roots it trusts, so the stored copy is still the one an earlier install took." ;;
+        *) warn "The engine would not rewrite the $CA_VOLUME_NAME volume, so it still holds the roots an earlier install stored." ;;
+    esac
+}
+
+# Read the roots Windows trusts and put them in the volume, replacing whatever is there. Both
+# callers above want the same five steps and differ only in what they say afterwards, so the steps
+# live here and WINDOWS_ROOTS_STATUS says which of four things happened:
+#
+#   stored       the volume now holds the roots Windows trusts
+#   none         Windows answered, and trusts none for TLS server authentication
+#   unreadable   Windows could not be asked at all: no interop, or the read timed out
+#   refused      the engine would not write the volume
+#
+# Returns 0 only for `stored`. An empty answer still REPLACES the stored copy, because keeping it
+# is keeping exactly the trust this exists to drop; a read that never reached Windows leaves it
+# alone, because a slow PowerShell is not a revocation.
+store_windows_roots() {
+    local roots pem rc=0
+    WINDOWS_ROOTS_STATUS=""
+    if ! roots="$(windows_roots_pem)"; then
+        WINDOWS_ROOTS_STATUS="unreadable"
+        return 1
+    fi
     pem="$(mktemp)"
     printf '%s\n' "$roots" > "$pem"
+    # the agent runs unprivileged, and these are public certificates
     chmod 644 "$pem"
     if ! seed_ca_volume "$pem"; then
-        warn "The engine would not rewrite the $CA_VOLUME_NAME volume, so it still holds the roots an earlier install stored."
+        WINDOWS_ROOTS_STATUS="refused"
+        rc=1
     elif grep -q -e '-----BEGIN CERTIFICATE-----' "$pem"; then
-        info "Replaced the stored copy with the roots Windows trusts today."
+        WINDOWS_ROOTS_STATUS="stored"
     else
-        warn "Windows reports no roots for TLS server authentication, so the stored copy now holds none."
+        WINDOWS_ROOTS_STATUS="none"
+        rc=1
     fi
     rm -f "$pem"
+    return "$rc"
 }
 
 # copy a PEM file into the roots volume, replacing what an earlier install left there. It goes in
@@ -869,7 +878,7 @@ main() {
     # ghcr.io, Fulcio or Rekor, and failing *after* ARES_RESET=1 had already deleted the volume
     # would leave the host with no agent and no identity to go back to.
     # before verify_images, so the check that follows is made against the roots Windows trusts NOW
-    # rather than against a copy an earlier install took.
+    # rather than against a copy an earlier install took
     resync_windows_roots
     verify_images
     reset_state

@@ -92,9 +92,11 @@ jobs:
               exit 1
             fi
             # 3. and if THIS push is the one that cut the version, the tag has to be on THIS
-            #    commit. Without that, a tag parked anywhere else ends the run GREEN as an
-            #    "earlier release" at step 4, with the images never built and nobody told, while
-            #    the ruleset freezes the tag that every install URL reads scripts from.
+            #    commit. Checks 1 and 2 leave exactly one way for the two to differ: the version
+            #    went X -> Y -> X, so an older main commit cut X as well and carries the tag and
+            #    the published images for it. Without this, that ends the run GREEN as an "earlier
+            #    release" at step 4, with the images never built and nobody told, while the
+            #    ruleset freezes the tag that every install URL reads scripts from.
             if [ "$(version_at "${GITHUB_SHA}^1")" != "${VERSION}" ] && [ "${at}" != "${GITHUB_SHA}" ]; then
               echo "::error::${GITHUB_SHA} is the commit that cut ${VERSION}, so ${TAG} belongs on it, but it already points at ${at}. Find out who pushed it; clearing it needs someone with ruleset admin."
               exit 1

@@ -756,15 +756,14 @@ def test_the_verifier_checks_an_image_exactly_as_the_installer_does(name: str) -
 
 def test_the_verifier_trusts_the_same_signer_and_the_same_cosign() -> None:
     # given the constants that decide what counts as genuine
-    wanted = re.findall(
-        r"^(COSIGN_(?:IMAGE|IDENTITY|ISSUER)=.*)$", BOOTSTRAP.read_text(), re.M
-    )
-    found = re.findall(r"^(COSIGN_(?:IMAGE|IDENTITY|ISSUER)=.*)$", VERIFY.read_text(), re.M)
+    names = r"^(COSIGN_(?:IMAGE|IDENTITY|ISSUER|SOURCE_REPO|SOURCE_REF)=.*)$"
+    wanted = re.findall(names, BOOTSTRAP.read_text(), re.M)
+    found = re.findall(names, VERIFY.read_text(), re.M)
 
     # then both scripts pin the same signer, the same OIDC issuer and the same cosign build. A
     # verifier that accepted something the installer refuses (or the reverse) would mean the
     # install path you happened to pick decided whether an image was acceptable.
-    assert len(wanted) == 3, f"bootstrap.sh no longer pins three cosign constants: {wanted}"
+    assert len(wanted) == 5, f"bootstrap.sh no longer pins five cosign constants: {wanted}"
     assert found == wanted, "verify-images.sh pins a different signer, issuer or cosign"
 
 
