@@ -204,7 +204,7 @@ jobs:
             # the release is an input, so it says what the caller asked for. Signing it unchecked
             # would let a build claim a release it is not: the bytes being signed are the checked
             # out commit's, so that commit's version file is what decides.
-            built="$(sed -n 's/^__version__ = "\(.*\)"/\1/p' agent/__version__.py)"
+            built="$(bash scripts/read-version.sh || true)"
             if [ "$built" != "$RELEASE" ]; then
               echo "::error::asked to sign these bytes as release ${RELEASE}, but the commit being built reads ${built:-nothing}"
               exit 1

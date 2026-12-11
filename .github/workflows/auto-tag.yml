@@ -43,7 +43,7 @@ jobs:
       - name: Read agent version
         id: ver
         run: |
-          version="$(sed -n 's/^__version__ = "\(.*\)"/\1/p' agent/__version__.py)"
+          version="$(bash scripts/read-version.sh || true)"
           if [ -z "$version" ]; then
             echo "::error::Could not parse __version__ from agent/__version__.py"
             exit 1
@@ -66,7 +66,7 @@ jobs:
         run: |
           # ^{commit} so an annotated tag and a lightweight one answer the same question.
           version_at() {  # <commit> -> the version its agent/__version__.py reads, or nothing
-            git show "$1:agent/__version__.py" 2>/dev/null | sed -n 's/^__version__ = "\(.*\)"/\1/p' || true
+            bash scripts/read-version.sh "$1" || true
           }
           if at="$(git rev-parse -q --verify "refs/tags/${TAG}^{commit}")"; then
             # 1. it has to name a commit on main's OWN history, which is its FIRST-PARENT chain.

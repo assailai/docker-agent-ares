@@ -56,6 +56,20 @@ def _git(cwd: Path, *args: str) -> str:
     return done.stdout.strip()
 
 
+def _install_version_reader(tree: Path) -> None:
+    """Put the repository's own scripts/read-version.sh into a throwaway tree.
+
+    The workflow calls it by path after its checkout, so a rehearsal needs it there too, and the
+    real file rather than a copy: a rehearsal that parsed the version its own way would prove
+    nothing about what the release reads.
+    """
+    scripts = tree / "scripts"
+    scripts.mkdir(exist_ok=True)
+    reader = scripts / "read-version.sh"
+    reader.write_text((_REPO / "scripts/read-version.sh").read_text())
+    reader.chmod(0o755)
+
+
 class Rehearsal(NamedTuple):
     """One rehearsed release: what the step printed, what it decided, and where it ran."""
 
@@ -111,6 +125,7 @@ def release(tmp_path: Path) -> Release:
         _git(repo, "init", "-q", "-b", "main")
         _git(repo, "remote", "add", "origin", str(remote))
         (repo / "agent").mkdir()
+        _install_version_reader(repo)
 
         commits: dict[str, str] = {}
         for name, marker in (("old", "3.14.3"), ("previous", "3.15.0"), ("bump", version)):

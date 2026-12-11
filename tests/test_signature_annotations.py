@@ -273,6 +273,8 @@ def test_the_build_refuses_a_caller_that_is_not_this_repository() -> None:
 def test_the_release_annotation_matches_the_commit_being_built() -> None:
     """`release_version` is an input, so on its own it says only what the caller claimed."""
     run = _sign_step()["run"]
-    assert "agent/__version__.py" in run, "the signed release is not checked against the commit"
+    assert "scripts/read-version.sh" in run, (
+        "the signed release is not checked against the version the checked out commit holds"
+    )
     assert 'if [ "$built" != "$RELEASE" ]; then' in run
     assert run.index("$built") < run.index('args+=(-a "ares.release=${RELEASE}")')

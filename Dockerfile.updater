@@ -106,8 +106,9 @@ COPY updater/ ./updater/
 # parse, the floor would read as unknown, and the image would ship with the whole downgrade guard
 # silently switched off. Refusing it here is the only place that is cheap to catch.
 COPY agent/__version__.py /tmp/release.py
-RUN sed -n 's/^__version__ = "\(.*\)"$/\1/p' /tmp/release.py > updater/RELEASE \
-    && rm /tmp/release.py \
+COPY scripts/read-version.sh /tmp/read-version.sh
+RUN sh /tmp/read-version.sh /tmp/release.py > updater/RELEASE \
+    && rm /tmp/release.py /tmp/read-version.sh \
     && test -s updater/RELEASE \
     && release="$(cat updater/RELEASE)" \
     && case "${release}" in \
