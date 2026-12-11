@@ -146,6 +146,36 @@ def test_read_target_ignores_anything_that_is_not_a_plain_file(
     assert main._read_target() is None, "a symlink out of the data directory was followed"
 
 
+def test_read_target_leaks_no_descriptor_when_the_wrapper_cannot_be_built(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # os.open hands back a bare descriptor and os.fdopen is what takes ownership of it. Between
+    # the two there is nothing to close it, and this read happens on every tick for the life of
+    # the updater, so a descriptor lost here is lost once a tick until the process runs out.
+    target = tmp_path / "update-target.json"
+    target.write_text('{"version": "2.5.0"}')
+    monkeypatch.setattr(main, "settings", _settings(target_file=target))
+
+    opened: list[int] = []
+    real_open = os.open
+
+    def remember(*args: object, **kwargs: object) -> int:
+        fd = real_open(*args, **kwargs)  # type: ignore[arg-type]
+        opened.append(fd)
+        return fd
+
+    def refuse(*args: object, **kwargs: object):
+        raise OSError("no wrapper for you")
+
+    monkeypatch.setattr(main.os, "open", remember)
+    monkeypatch.setattr(main.os, "fdopen", refuse)
+
+    assert main._read_target() is None
+    assert opened, "the read never opened the handoff"
+    with pytest.raises(OSError):
+        os.fstat(opened[0])  # closed, so the descriptor number is no longer valid
+
+
 def test_read_target_survives_deeply_nested_json(
     tmp_path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

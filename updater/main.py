@@ -68,13 +68,20 @@ def _read_target() -> str | None:
     except OSError:
         return None  # not written yet, or not a plain file we may open: no update is queued
     try:
-        with os.fdopen(fd, "rb") as handle:
+        handle = os.fdopen(fd, "rb")
+    except OSError:
+        # the wrapper owns the descriptor once it exists, so this is the one window in which
+        # closing it is still ours to do. The updater reads this file on every tick, forever.
+        os.close(fd)
+        return None
+    with handle:
+        try:
             if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
                 logger.warning("ignoring update target at %s: not a regular file", settings.target_file)
                 return None
             raw = handle.read(_MAX_TARGET_BYTES + 1)
-    except OSError:
-        return None
+        except OSError:
+            return None
     if len(raw) > _MAX_TARGET_BYTES:
         logger.warning("ignoring update target at %s: larger than %d bytes", settings.target_file, _MAX_TARGET_BYTES)
         return None
