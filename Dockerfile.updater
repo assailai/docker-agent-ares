@@ -106,8 +106,9 @@ COPY updater/ ./updater/
 # parse, the floor would read as unknown, and the image would ship with the whole downgrade guard
 # silently switched off. Refusing it here is the only place that is cheap to catch.
 COPY agent/__version__.py /tmp/release.py
-RUN sed -n 's/^__version__ = "\(.*\)"$/\1/p' /tmp/release.py > updater/RELEASE \
-    && rm /tmp/release.py \
+COPY scripts/read-version.sh /tmp/read-version.sh
+RUN sh /tmp/read-version.sh /tmp/release.py > updater/RELEASE \
+    && rm /tmp/release.py /tmp/read-version.sh \
     && test -s updater/RELEASE \
     && release="$(cat updater/RELEASE)" \
     && case "${release}" in \
@@ -117,8 +118,16 @@ RUN sed -n 's/^__version__ = "\(.*\)"$/\1/p' /tmp/release.py > updater/RELEASE \
         || { echo "RELEASE '${release}' is not a plain x.y.z" >&2; exit 1; }
 ENV PYTHONPATH=/app \
     PYTHONUNBUFFERED=1 \
-    PYTHONDONTWRITEBYTECODE=1
+    PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONNOUSERSITE=1
 
 # Runs as root: docker mode needs the socket (host-equivalent access by design); k8s mode
 # uses its ServiceAccount.
-ENTRYPOINT ["python", "-m", "updater.main"]
+#
+# `-s` BECAUSE HOME IS WRITABLE AND THIS PROCESS IS ROOT. Python adds a per-user site directory
+# under $HOME and imports `usercustomize` from it before any of our code runs, and CPython does
+# not care who owns what it finds there. The updater's HOME is scratch space, so anything that can
+# write it could run as root here. `-s` drops that directory and the import with it; the
+# PYTHONNOUSERSITE above says the same thing for anyone who starts the module by hand. Not `-I`,
+# which would also drop the PYTHONPATH this image is laid out around.
+ENTRYPOINT ["python", "-s", "-m", "updater.main"]

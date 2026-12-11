@@ -75,7 +75,10 @@ def test_updater_pins_match_what_the_agent_tests_run_against(
     assert not drifted, f"updater pins differ from {agent_file} (updater, agent): {drifted}"
 
 
-@pytest.mark.parametrize("lock", ["requirements-lock.txt", "requirements-updater-lock.txt"])
+@pytest.mark.parametrize(
+    "lock",
+    ["requirements-lock.txt", "requirements-updater-lock.txt", "requirements-dev-lock.txt"],
+)
 def test_every_locked_package_carries_an_artifact_hash(lock: str) -> None:
     # given the lock
     hashes = _hashes(lock)
@@ -91,7 +94,13 @@ def test_every_locked_package_carries_an_artifact_hash(lock: str) -> None:
 
 @pytest.mark.parametrize(
     ("source", "lock"),
-    [("requirements.txt", "requirements-lock.txt"), ("requirements-updater.txt", "requirements-updater-lock.txt")],
+    [
+        ("requirements.txt", "requirements-lock.txt"),
+        ("requirements-updater.txt", "requirements-updater-lock.txt"),
+        # the test environment is locked too: it runs on a main-ref runner beside the job that
+        # signs the release images, and shares an Actions cache namespace with it
+        ("requirements-dev.txt", "requirements-dev-lock.txt"),
+    ],
 )
 def test_the_lock_is_in_step_with_the_file_it_was_compiled_from(source: str, lock: str) -> None:
     # given the hand-edited pins and the generated lock

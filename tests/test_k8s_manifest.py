@@ -171,3 +171,49 @@ def test_both_containers_run_on_a_read_only_root_filesystem(name: str) -> None:
         assert security.get("readOnlyRootFilesystem") is True, (
             f"{container} in {name} can write its own root filesystem"
         )
+
+
+def _writable_volumes(spec: dict) -> set[str]:
+    """The volume names this container can write: every mount it does not take read-only."""
+    return {m["name"] for m in spec.get("volumeMounts", []) if not m.get("readOnly")}
+
+
+@pytest.mark.parametrize("name", list(_MANIFESTS), ids=lambda n: n.split("/")[-1])
+def test_the_two_containers_share_no_writable_volume(name: str) -> None:
+    # The updater's HOME is its /tmp, so cosign's Sigstore cache, its docker config, the merged CA
+    # bundle and Python's user site directory all live there. One emptyDir for both containers let
+    # the unprivileged agent write every one of them, and a .pth file under the user site runs as
+    # root in the updater the next time it starts. The agent then holds the token it was kept away
+    # from, which can patch this very Deployment.
+    containers = _containers(_MANIFESTS[name]())
+    shared = _writable_volumes(containers["ares-agent"]) & _writable_volumes(
+        containers["ares-updater"]
+    )
+
+    assert not shared, f"{name}: the agent and the updater both write {sorted(shared)}"
+
+
+@pytest.mark.parametrize("name", list(_MANIFESTS), ids=lambda n: n.split("/")[-1])
+def test_the_only_agent_written_path_the_updater_reads_is_read_only(name: str) -> None:
+    # /data is the handoff: the agent writes update-target.json and the updater reads it. That one
+    # crossing is deliberate and is the reason the mount is read-only on the updater's side.
+    updater = _containers(_MANIFESTS[name]())["ares-updater"]
+    data = next(m for m in updater["volumeMounts"] if m["mountPath"] == "/data")
+
+    assert data.get("readOnly") is True, f"{name}: the updater can write the agent's data volume"
+
+
+@pytest.mark.parametrize("name", list(_MANIFESTS), ids=lambda n: n.split("/")[-1])
+def test_the_updater_home_is_a_volume_of_its_own(name: str) -> None:
+    # HOME is where the loading happens, so it is named explicitly rather than left to the
+    # shared-volume check above to catch by implication.
+    containers = _containers(_MANIFESTS[name]())
+    home = next(
+        (e["value"] for e in containers["ares-updater"].get("env", []) if e["name"] == "HOME"), None
+    )
+    assert home, f"{name}: the updater sets no HOME, so cosign's cache lands somewhere unasserted"
+    at_home = {m["name"] for m in containers["ares-updater"]["volumeMounts"] if m["mountPath"] == home}
+    assert at_home, f"{name}: nothing is mounted at the updater's HOME ({home})"
+    assert not (at_home & _writable_volumes(containers["ares-agent"])), (
+        f"{name}: the agent can write the updater's HOME ({home})"
+    )

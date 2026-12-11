@@ -79,6 +79,11 @@ class UpdaterSettings(BaseSettings):
         r"refs/heads/main$"
     )
     cosign_issuer: str = "https://token.actions.githubusercontent.com"
+    # The SAN above says only WHICH workflow signed, and that workflow is callable by any
+    # repository, so the SAN is the same for a run that belongs to somebody else. These say WHOSE
+    # run it was and on which ref, neither of which a caller can choose.
+    cosign_source_repository: str = "assailai/docker-agent-ares"
+    cosign_source_ref: str = "refs/heads/main"
     # cosign key-based verification (alternative): path to a cosign public key.
     cosign_key: str = ""
 

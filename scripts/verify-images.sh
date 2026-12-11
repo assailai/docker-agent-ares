@@ -39,8 +39,8 @@
 set -euo pipefail
 
 # Defaults to the current pinned release; override with ARES_VERSION=X.Y.Z or ARES_IMAGE=<full ref>.
-IMAGE="${ARES_IMAGE:-docker.io/assailai/ares-agent:${ARES_VERSION:-3.17.1}}"
-UPDATER_IMAGE="${ARES_UPDATER_IMAGE:-docker.io/assailai/ares-updater:${ARES_VERSION:-3.17.1}}"
+IMAGE="${ARES_IMAGE:-docker.io/assailai/ares-agent:${ARES_VERSION:-3.17.2}}"
+UPDATER_IMAGE="${ARES_UPDATER_IMAGE:-docker.io/assailai/ares-updater:${ARES_VERSION:-3.17.2}}"
 # cosign, to check both images before either one runs. By DIGEST, and from Sigstore rather than
 # from our own updater image: a substituted ares-updater must not be the thing that vouches for
 # itself. v3.1.4, the version Dockerfile.updater builds from source; the same digest is served from
@@ -51,6 +51,13 @@ COSIGN_IMAGE="${ARES_COSIGN_IMAGE:-ghcr.io/sigstore/cosign/cosign@sha256:0f06154
 # fails if they drift. refs/heads/main only: a tag ref is not protected (ARES-2327).
 COSIGN_IDENTITY='^https://github\.com/assailai/docker-agent-ares/\.github/workflows/docker-build\.yml@refs/heads/main$'
 COSIGN_ISSUER="https://token.actions.githubusercontent.com"
+# The SAN alone says only WHICH workflow signed, and this one is callable by any repository, so
+# the SAN is the same for a run that belongs to somebody else. These two claims say WHOSE run it
+# was and on which ref, which the caller cannot choose, so a signature minted outside this
+# repository's main fails here even when it carries the right identity and annotations.
+COSIGN_SOURCE_REPO="assailai/docker-agent-ares"
+COSIGN_SOURCE_REF="refs/heads/main"
+
 # where extra roots are mounted: the drop-in directory the agent and the updater both read
 # (EXTRA_CA_DIR in agent/tlsconf.py and updater/tlsconf.py), and cosign through SSL_CERT_DIR.
 EXTRA_CA_MOUNT="/certs"
@@ -310,7 +317,9 @@ verify_image() {
     while IFS= read -r arg; do cosign_args+=("$arg"); done < <(cosign_ca_args "$ca_dir" "$EXTRA_CA_VOLUME")
     cosign_args+=("$COSIGN_IMAGE" verify "$digest"
         --certificate-identity-regexp "$COSIGN_IDENTITY"
-        --certificate-oidc-issuer "$COSIGN_ISSUER")
+        --certificate-oidc-issuer "$COSIGN_ISSUER"
+        --certificate-github-workflow-repository "$COSIGN_SOURCE_REPO"
+        --certificate-github-workflow-ref "$COSIGN_SOURCE_REF")
     # A pre-3.17.0 release predates the annotation scheme, so a deliberate rollback to one (the
     # documented `ARES_VERSION=3.14.3 bash scripts/bootstrap.sh`) has only the bare signature to
     # verify: requiring an annotation it cannot carry would refuse a genuinely signed image. 3.17.0

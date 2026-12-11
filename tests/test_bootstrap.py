@@ -756,15 +756,14 @@ def test_the_verifier_checks_an_image_exactly_as_the_installer_does(name: str) -
 
 def test_the_verifier_trusts_the_same_signer_and_the_same_cosign() -> None:
     # given the constants that decide what counts as genuine
-    wanted = re.findall(
-        r"^(COSIGN_(?:IMAGE|IDENTITY|ISSUER)=.*)$", BOOTSTRAP.read_text(), re.M
-    )
-    found = re.findall(r"^(COSIGN_(?:IMAGE|IDENTITY|ISSUER)=.*)$", VERIFY.read_text(), re.M)
+    names = r"^(COSIGN_(?:IMAGE|IDENTITY|ISSUER|SOURCE_REPO|SOURCE_REF)=.*)$"
+    wanted = re.findall(names, BOOTSTRAP.read_text(), re.M)
+    found = re.findall(names, VERIFY.read_text(), re.M)
 
     # then both scripts pin the same signer, the same OIDC issuer and the same cosign build. A
     # verifier that accepted something the installer refuses (or the reverse) would mean the
     # install path you happened to pick decided whether an image was acceptable.
-    assert len(wanted) == 3, f"bootstrap.sh no longer pins three cosign constants: {wanted}"
+    assert len(wanted) == 5, f"bootstrap.sh no longer pins five cosign constants: {wanted}"
     assert found == wanted, "verify-images.sh pins a different signer, issuer or cosign"
 
 
@@ -888,13 +887,56 @@ def test_repo_of_finds_the_repository_in_every_reference_form(ref: str, expected
     assert done.stdout == expected, f"repo_of({ref!r}) = {done.stdout!r}"
 
 
+#: every README section that starts or replaces a container, and the command in it that does.
+#: Option C runs the bootstrap script, which verifies inside itself rather than calling
+#: verify-images.sh, so it is checked by name against the script the rest of this file drives.
+_STARTING_SECTIONS = {
+    "### Option A: Docker run": "docker run -d --name ares-agent",
+    "### Option B: Docker Compose": "docker compose up -d",
+    "### Option C: Bootstrap script": None,
+    "### Option D: Kubernetes": "kubectl apply -f ares-agent.yaml",
+    "## Upgrading": "docker rm -f ares-agent",
+}
+
+
+def test_every_section_that_starts_a_container_is_covered_here() -> None:
+    """The list above is hand written, so this is what stops it going quietly out of date.
+
+    An Option E that nobody adds to it would otherwise be exactly the gap this whole group of
+    tests exists to close: a documented way in with no verification, sitting beside four that
+    have it.
+    """
+    # given every install heading the README offers, plus the upgrade
+    headings = set(re.findall(r"^#{2,3} (?:Option [A-Z]: .+|Upgrading)$", README.read_text(), re.M))
+
+    # then each one is covered above
+    assert headings == set(_STARTING_SECTIONS), (
+        f"README sections not covered by these tests: {headings - set(_STARTING_SECTIONS)}; "
+        f"covered but gone from the README: {set(_STARTING_SECTIONS) - headings}"
+    )
+
+
+def test_the_bootstrap_option_goes_through_the_script_that_verifies() -> None:
+    # given Option C's own section
+    readme = README.read_text()
+    start = readme.index("### Option C: Bootstrap script")
+    section = readme[start : readme.index("\n### ", start + 10)]
+
+    # then what it tells the operator to run is the script, which verifies before it starts
+    # anything (test_the_installer_verifies_before_it_starts_anything pins that end of it), and
+    # it does not hand out a docker run alongside, which would be the unverified path again
+    assert "bootstrap.sh" in section
+    assert "docker run" not in section, "Option C shows a docker run beside the script"
+
+
 @pytest.mark.parametrize(
     ("option", "apply_command"),
     [
-        ("### Option B: Docker Compose", "docker compose up -d"),
-        ("### Option D: Kubernetes", "kubectl apply -f ares-agent.yaml"),
+        (option, command)
+        for option, command in _STARTING_SECTIONS.items()
+        if command is not None
     ],
-    ids=["compose", "kubernetes"],
+    ids=["docker-run", "compose", "kubernetes", "upgrade"],
 )
 def test_the_documented_install_verifies_before_it_starts_anything(
     option: str, apply_command: str
@@ -908,12 +950,40 @@ def test_the_documented_install_verifies_before_it_starts_anything(
     # then the verify step is in it, and it comes BEFORE the command that starts the containers.
     # On Kubernetes this ordering is the whole control - kubectl applies a bare tag quite happily -
     # so a README that lost the step, or printed it afterwards, would leave the k8s path exactly
-    # where ARES-2351 found it.
+    # where it was found. EVERY section that starts or replaces a container is listed here, not
+    # the two that were easiest to make verify: the docker run install and the upgrade beside it
+    # were the paths left pulling a mutable tag, and the dashboard hands the first one out.
     assert "verify-images.sh" in section, f"{option} no longer tells the operator to verify"
     assert apply_command in section, f"{option} no longer shows {apply_command!r}"
     assert section.index("verify-images.sh") < section.index(apply_command), (
         f"{option} starts the containers before verifying them"
     )
+
+
+@pytest.mark.parametrize(
+    "option",
+    ["### Option A: Docker run", "## Upgrading"],
+    ids=["docker-run", "upgrade"],
+)
+def test_the_documented_docker_run_starts_a_digest_and_never_a_tag(option: str) -> None:
+    """Verifying and then starting the tag anyway checks the wrong bytes.
+
+    The tag is resolved again by the pull, and whoever can write to the Docker Hub repositories
+    can move it in between. The two paths here are the ones that used to do exactly that.
+    """
+    # given the section, and the lines of it that start a container
+    readme = README.read_text()
+    start = readme.index(option)
+    section = readme[start : readme.index("\n### ", start + len(option))]
+
+    # then what it runs is the digest the verify step wrote, and the image is nowhere named by tag
+    assert "ARES_AGENT_DIGEST" in section, f"{option} does not start the verified digest"
+    tagged = [
+        line
+        for line in section.splitlines()
+        if "assailai/ares-agent:" in line and not line.lstrip().startswith("#")
+    ]
+    assert not tagged, f"{option} still names the image by tag: {tagged}"
 
 
 # --- what a failed verification tells the operator ----------------------------------------------
@@ -997,7 +1067,9 @@ def _verify_through(
     text = script.read_text()
     constants = "\n".join(
         re.findall(
-            r"^(?:COSIGN_(?:IMAGE|IDENTITY|ISSUER)|ANNOTATED_SINCE|EXTRA_CA_(?:MOUNT|VOLUME))=.*$",
+            # COSIGN_\w+ rather than a list: a harness that hand-copies the script's constants
+            # goes quietly out of date, and under `set -u` the stub shell dies somewhere unrelated
+            r"^(?:COSIGN_\w+|ANNOTATED_SINCE|EXTRA_CA_(?:MOUNT|VOLUME))=.*$",
             text,
             flags=re.M,
         )

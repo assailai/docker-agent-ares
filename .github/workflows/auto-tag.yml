@@ -43,7 +43,7 @@ jobs:
       - name: Read agent version
         id: ver
         run: |
-          version="$(sed -n 's/^__version__ = "\(.*\)"/\1/p' agent/__version__.py)"
+          version="$(bash scripts/read-version.sh || true)"
           if [ -z "$version" ]; then
             echo "::error::Could not parse __version__ from agent/__version__.py"
             exit 1
@@ -65,21 +65,43 @@ jobs:
           VERSION: ${{ steps.ver.outputs.version }}
         run: |
           # ^{commit} so an annotated tag and a lightweight one answer the same question.
+          version_at() {  # <commit> -> the version its agent/__version__.py reads, or nothing
+            bash scripts/read-version.sh "$1" || true
+          }
           if at="$(git rev-parse -q --verify "refs/tags/${TAG}^{commit}")"; then
-            # 1. it has to name a commit in this branch's reviewed history. Anything else is
-            #    unreviewed code wearing a release name, and the run fails rather than skipping.
-            if ! git merge-base --is-ancestor "${at}" "${GITHUB_SHA}"; then
-              echo "::error::${TAG} points at ${at}, which is not in the history of main at ${GITHUB_SHA}. A release tag must name a reviewed commit. Find out who pushed it; note that the v* ruleset refuses deletion, so clearing it needs someone with ruleset admin to lift that rule, delete the tag, and put it back."
+            # 1. it has to name a commit on main's OWN history, which is its FIRST-PARENT chain.
+            #    `merge-base --is-ancestor` is not that question. Release PRs land as merge
+            #    commits, so every commit on the PR branch becomes an ancestor of main through
+            #    the merge's second parent, and each one at or after the bump reads the new
+            #    version. An account that can push tags but not merge could therefore park the
+            #    release name on a PR commit that was never main's tip and never reviewed as one.
+            if ! git rev-list --first-parent "${GITHUB_SHA}" | grep -qxF "${at}"; then
+              echo "::error::${TAG} points at ${at}, which is not in the history of main at ${GITHUB_SHA}: main's own history is its first-parent chain, and ${at} is not on it, so it reached main only by being merged in. A release tag must name a commit that WAS main. Find out who pushed it; note that the v* ruleset refuses deletion, so clearing it needs someone with ruleset admin to lift that rule, delete the tag, and put it back."
               exit 1
             fi
-            # 2. and it has to be the commit that cut THIS version. Check 1 on its own would wave
-            #    through a tag parked on any older main commit.
-            tagged="$(git show "${at}:agent/__version__.py" 2>/dev/null | sed -n 's/^__version__ = "\(.*\)"/\1/p' || true)"
+            # 2. and it has to be the commit that CUT this version, not merely one that carries
+            #    it: every commit after a bump reads the new version too. So the version file
+            #    reads ${VERSION} there and something else at its first parent.
+            tagged="$(version_at "${at}")"
             if [ "${tagged}" != "${VERSION}" ]; then
               echo "::error::${TAG} points at ${at}, whose agent/__version__.py reads '${tagged:-nothing}' rather than ${VERSION}."
               exit 1
             fi
-            # 3. a legitimate tag on THIS commit is a release that was started and may have no
+            if [ "$(version_at "${at}^1")" = "${VERSION}" ]; then
+              echo "::error::${TAG} points at ${at}, which did not cut ${VERSION}: its parent already read it. The tag belongs on the commit that changed the version."
+              exit 1
+            fi
+            # 3. and if THIS push is the one that cut the version, the tag has to be on THIS
+            #    commit. Checks 1 and 2 leave exactly one way for the two to differ: the version
+            #    went X -> Y -> X, so an older main commit cut X as well and carries the tag and
+            #    the published images for it. Without this, that ends the run GREEN as an "earlier
+            #    release" at step 4, with the images never built and nobody told, while the
+            #    ruleset freezes the tag that every install URL reads scripts from.
+            if [ "$(version_at "${GITHUB_SHA}^1")" != "${VERSION}" ] && [ "${at}" != "${GITHUB_SHA}" ]; then
+              echo "::error::${GITHUB_SHA} is the commit that cut ${VERSION}, so ${TAG} belongs on it, but it already points at ${at}. Find out who pushed it; clearing it needs someone with ruleset admin."
+              exit 1
+            fi
+            # 4. a legitimate tag on THIS commit is a release that was started and may have no
             #    images: an earlier run that died after tagging, or a dispatch re-run. Build it.
             #    On an older commit it is a past release, and rebuilding would publish a different
             #    digest under a semver tag that is supposed to be immutable, so leave it alone.

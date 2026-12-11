@@ -45,13 +45,12 @@ jobs:
             echo "agent/__version__.py is unchanged in this PR; nothing to check."
             exit 0
           fi
-          version="$(sed -n 's/^__version__ = "\(.*\)"/\1/p' agent/__version__.py)"
+          version="$(bash scripts/read-version.sh || true)"
           if [ -z "$version" ]; then
             echo "::error::Could not parse __version__ from agent/__version__.py"
             exit 1
           fi
-          was="$(git show "${BASE_SHA}:agent/__version__.py" 2>/dev/null \
-            | sed -n 's/^__version__ = "\(.*\)"/\1/p' || true)"
+          was="$(bash scripts/read-version.sh "${BASE_SHA}" || true)"
           if [ "$version" = "$was" ]; then
             echo "agent/__version__.py changed but the version is still ${version}; nothing to check."
             exit 0

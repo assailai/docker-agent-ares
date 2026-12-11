@@ -40,14 +40,14 @@ jobs:
         with:
           python-version: '3.12'   # matches Dockerfile's python:3.12-alpine
           cache: pip
-          cache-dependency-path: |
-            requirements.txt
-            requirements-dev.txt
+          cache-dependency-path: requirements-dev-lock.txt
 
+      # FROM THE LOCK, WITH HASHES, AND WITHOUT FETCHING A NEW PIP FIRST. This job runs on main
+      # beside the one that signs the release images, and shares its Actions cache namespace; see
+      # Release Integrity in SECURITY.md for why that makes an unhashed install here a way into a
+      # signed image. The runner's own pip is why the upgrade is gone.
       - name: Install dependencies
-        run: |
-          python -m pip install --upgrade pip
-          pip install -r requirements-dev.txt
+        run: pip install --require-hashes -r requirements-dev-lock.txt
 
       - name: Run tests
         run: pytest -q
@@ -74,4 +74,8 @@ jobs:
 
       - name: Read the Windows roots the way the installer does
         shell: wsl-bash {0}
+        env:
+          # the runner is elevated, so a Root store it cannot write is a result rather than a
+          # limitation of the machine: fail instead of skipping the checks and reporting green
+          E2E_REQUIRE_ROOT_CHECKS: "1"
         run: bash scripts/e2e_windows_roots.sh

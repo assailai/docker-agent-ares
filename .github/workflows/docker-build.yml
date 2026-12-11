@@ -51,6 +51,16 @@ jobs:
             image: assailai/ares-updater
 
     steps:
+      # `on: workflow_call` in a public repository lets ANY repository call this, with its own ref,
+      # secrets and checkout; the only thing that stays ours is the SAN Fulcio writes.
+      # `github.repository` is the caller's, so it is what has to be checked, and first: before the
+      # checkout, the registry login and any OIDC token. A build that signs nothing still gets one.
+      - name: Refuse to run for another repository
+        if: github.repository != 'assailai/docker-agent-ares'
+        run: |
+          echo "::error::This workflow was called by ${{ github.repository }}. It builds and signs the Ares images under an identity that only assailai/docker-agent-ares may use, so it refuses every other caller."
+          exit 1
+
       # Fulcio takes the certificate SAN from job_workflow_ref, and the ref there is the CALLER's.
       # The updater trusts exactly one: this workflow at refs/heads/main, the protected branch.
       # Anything else must not reach the registry login, the push or the signature, so fail before
@@ -122,7 +132,11 @@ jobs:
           platforms: linux/amd64
           load: true
           tags: scan-target:local
-          cache-from: type=gha,scope=${{ matrix.dockerfile }}
+          # On a release this is THE cold build: it resolves the Dockerfile's packages from the
+          # commit, and the push build below reuses these layers, so the bytes the gate passes are
+          # the bytes that get signed. See Release Integrity in SECURITY.md.
+          cache-from: ${{ !inputs.push && format('type=gha,scope={0}', matrix.dockerfile) || '' }}
+          no-cache: ${{ inputs.push }}
 
       - name: Refuse a fixable High or Critical vulnerability
         env:
@@ -142,8 +156,15 @@ jobs:
           push: ${{ inputs.push }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha,scope=${{ matrix.dockerfile }}
-          cache-to: type=gha,mode=max,scope=${{ matrix.dockerfile }}
+          # NO SHARED CACHE ON A RELEASE: both ends hang off NOT being a push. Why a `type=gha`
+          # namespace is not this job's alone is in Release Integrity in SECURITY.md.
+          #
+          # `no-cache` is deliberately absent. The builder's local layers are the cold scan build's,
+          # from this job and this commit, and reusing them is what keeps the signed image the one
+          # the vulnerability gate passed: both Dockerfiles `apk add` without a pinned index, so a
+          # second cold build here could resolve different packages from the ones just scanned.
+          cache-from: ${{ !inputs.push && format('type=gha,scope={0}', matrix.dockerfile) || '' }}
+          cache-to: ${{ !inputs.push && format('type=gha,mode=max,scope={0}', matrix.dockerfile) || '' }}
 
       # keyless (OIDC) signing so the companion updater can cosign-verify the target before it
       # applies an update. Sign the manifest by digest, which covers every tag pointing at it.
@@ -166,6 +187,14 @@ jobs:
           role="${IMAGE##*/ares-}"
           args=(sign --recursive --yes -a "ares.image=${role}")
           if [ -n "$RELEASE" ]; then
+            # the release is an input, so it says what the caller asked for. Signing it unchecked
+            # would let a build claim a release it is not: the bytes being signed are the checked
+            # out commit's, so that commit's version file is what decides.
+            built="$(bash scripts/read-version.sh || true)"
+            if [ "$built" != "$RELEASE" ]; then
+              echo "::error::asked to sign these bytes as release ${RELEASE}, but the commit being built reads ${built:-nothing}"
+              exit 1
+            fi
             args+=(-a "ares.release=${RELEASE}")
           fi
           cosign "${args[@]}" "${IMAGE}@${DIGEST}"
