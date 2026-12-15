@@ -645,7 +645,22 @@ def test_ci_requires_the_root_store_checks() -> None:
 
     # then it turns the switch on, so a skipped Root-store check is a red build rather than a
     # green one nobody reads
-    assert str((steps[0].get("env") or {}).get("E2E_REQUIRE_ROOT_CHECKS")) == "1"
+    step = steps[0]
+    env = step.get("env") or {}
+    assert str(env.get("E2E_REQUIRE_ROOT_CHECKS")) == "1"
+
+    # AND the switch actually reaches the script. This step runs under `wsl-bash`, so `env:` sets
+    # a WINDOWS variable, and WSL passes a Windows variable through only when WSLENV names it.
+    # Without that the script sees nothing, defaults the switch to 0, and a runner that cannot
+    # place the roots exits 0: the green run proved nothing, because the checks happened to
+    # succeed and the switch was never read. Asserting the YAML key alone could not see this.
+    if "wsl" in str(step.get("shell", "")):
+        forwarded = "E2E_REQUIRE_ROOT_CHECKS" in str(env.get("WSLENV", ""))
+        on_the_command = "E2E_REQUIRE_ROOT_CHECKS=1" in str(step.get("run", ""))
+        assert forwarded or on_the_command, (
+            "the step runs under wsl-bash, so `env:` alone sets a Windows variable the script "
+            "never sees: name it in WSLENV, or set it on the command itself"
+        )
 
 
 def test_the_e2e_defines_no_function_that_shadows_a_core_utility() -> None:

@@ -78,4 +78,10 @@ jobs:
           # the runner is elevated, so a Root store it cannot write is a result rather than a
           # limitation of the machine: fail instead of skipping the checks and reporting green
           E2E_REQUIRE_ROOT_CHECKS: "1"
+          # This step runs under wsl-bash, so the line above sets a WINDOWS variable, and WSL hands
+          # a Windows variable to the distro only when WSLENV names it. Without this the script
+          # saw nothing, defaulted the switch to 0, and a runner that could not place the roots
+          # exited 0: the green run said nothing, because the checks happened to succeed and the
+          # switch was never read.
+          WSLENV: E2E_REQUIRE_ROOT_CHECKS
         run: bash scripts/e2e_windows_roots.sh
