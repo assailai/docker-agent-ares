@@ -8,4 +8,4 @@ trustme==1.2.1
 # Parses the k8s manifests in tests/test_k8s_manifest.py. Asserting on the real structure, not on
 # the text, is what makes "the agent container has no token" a claim about the deployment rather
 # than about where a line happens to sit in the file.
-pyyaml==6.0.3
+pyyaml==6.0.4
