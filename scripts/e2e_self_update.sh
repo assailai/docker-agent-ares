@@ -79,9 +79,15 @@ start_updater() {  # start_updater <version> [extra docker run args...]
         --restart=always "$@" "$REG/ares-updater:$version" >/dev/null
 }
 
+# BY DIGEST, because this runs on main beside the job that signs the release images. A tag can be
+# repointed by whoever owns it; a digest cannot. Both are refreshed by hand when the e2e needs a
+# newer base, which is the reviewed commit the pinning exists to require.
+REGISTRY_IMAGE=registry:2@sha256:a3d8aaa63ed8681a604f1dea0aa03f100d5895b6a58ace528858a7b332415373
+E2E_BASE_IMAGE=alpine:3.20@sha256:d9e853e87e55526f6b2917df91a2115c36dd7c696a35be12163d44e6e2a4b6bc
+
 echo "==> Local registry on :$PORT"
 docker rm -f "$REGISTRY" >/dev/null 2>&1
-docker run -d --name "$REGISTRY" -p "$PORT:5000" registry:2 >/dev/null || exit 1
+docker run -d --name "$REGISTRY" -p "$PORT:5000" "$REGISTRY_IMAGE" >/dev/null || exit 1
 
 BASE="${E2E_UPDATER_IMAGE:-}"
 if [ -z "$BASE" ]; then
@@ -92,7 +98,7 @@ fi
 
 echo "==> Publish agent and updater versions 1.0.0, 1.0.1, 1.0.2, 9.9.9 and 9.9.10"
 for v in 1.0.0 1.0.1 1.0.2 9.9.9 9.9.10; do
-    printf 'FROM alpine:3.20\nLABEL e2e.version=%s\nCMD ["sleep", "infinity"]\n' "$v" |
+    printf 'FROM %s\nLABEL e2e.version=%s\nCMD ["sleep", "infinity"]\n' "$E2E_BASE_IMAGE" "$v" |
         docker build -q -t "$REG/ares-agent:$v" - >/dev/null || exit 1
     # each updater image knows its own release, as Dockerfile.updater's RELEASE file gives it
     if [ "$v" = 9.9.9 ]; then

@@ -13,7 +13,9 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import re
+import stat
 import time
 from pathlib import Path
 
@@ -46,16 +48,52 @@ def _pick_backend() -> Backend | None:
     return next((backend for backend in _BACKENDS if backend.available()), None)
 
 
+# The handoff the agent writes is one small JSON object, `{"version": "x.y.z"}`, so a few hundred
+# bytes is already generous. The bound matters because the agent writes this file and the updater
+# is the privileged half: an unbounded read of a file the unprivileged container controls is a way
+# to push this process past its memory limit and restart it on demand.
+_MAX_TARGET_BYTES = 4096
+
+
 def _read_target() -> str | None:
+    """The version the agent wants, or None when there is nothing usable to read.
+
+    Opened rather than read whole: the file comes from the container this one is isolated from, so
+    it is opened without following a symlink and without blocking on a FIFO, checked to be an
+    ordinary file, and read up to a small bound. Anything else is ignored rather than fatal, since
+    a missing or malformed handoff just means no update is queued.
+    """
     try:
-        raw = settings.target_file.read_text()
+        fd = os.open(settings.target_file, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
     except OSError:
-        return None  # not written yet: no update is queued
+        return None  # not written yet, or not a plain file we may open: no update is queued
     try:
-        return json.loads(raw).get("version") or None
-    except ValueError:
+        handle = os.fdopen(fd, "rb")
+    except OSError:
+        # the wrapper owns the descriptor once it exists, so this is the one window in which
+        # closing it is still ours to do. The updater reads this file on every tick, forever.
+        os.close(fd)
+        return None
+    with handle:
+        try:
+            if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
+                logger.warning("ignoring update target at %s: not a regular file", settings.target_file)
+                return None
+            raw = handle.read(_MAX_TARGET_BYTES + 1)
+        except OSError:
+            return None
+    if len(raw) > _MAX_TARGET_BYTES:
+        logger.warning("ignoring update target at %s: larger than %d bytes", settings.target_file, _MAX_TARGET_BYTES)
+        return None
+    try:
+        target = json.loads(raw)
+    except (ValueError, RecursionError):
+        # RecursionError is a RuntimeError, not a ValueError, so deeply nested input needs naming
+        # here or it would escape the handler and end the tick.
         logger.warning("ignoring malformed update target at %s", settings.target_file)
         return None
+    version = target.get("version") if isinstance(target, dict) else None
+    return version if isinstance(version, str) and version else None
 
 
 # in-memory cache of target version -> the digest ref cosign verified for it. Lets a steady

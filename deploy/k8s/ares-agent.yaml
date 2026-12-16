@@ -103,7 +103,7 @@ spec:
           # so `kubectl apply` of the file as shipped started whatever Docker Hub's tag pointed
           # at. A real digest cannot be committed: kubectl has no substitution, and a release's
           # digest does not exist until that release is built.
-          image: docker.io/assailai/ares-agent:3.17.1@sha256:0000000000000000000000000000000000000000000000000000000000000000   # verify-images.sh writes the real digest
+          image: docker.io/assailai/ares-agent:3.17.2@sha256:0000000000000000000000000000000000000000000000000000000000000000   # verify-images.sh writes the real digest
           envFrom:
             - secretRef:
                 name: ares-agent
@@ -122,7 +122,7 @@ spec:
           volumeMounts:
             - name: data
               mountPath: /data
-            - name: tmp
+            - name: agent-tmp
               mountPath: /tmp
             # On a cluster behind a TLS-inspecting proxy, put the inspection root CA in a
             # ConfigMap and mount it here; the agent loads every PEM it finds and trusts them
@@ -153,7 +153,7 @@ spec:
           # container that gets the ServiceAccount able to patch this Deployment.
           # Placeholder digest, exactly as on the agent container above, and this is the one it
           # matters most for: it is the container with the Deployment-patching ServiceAccount.
-          image: docker.io/assailai/ares-updater:3.17.1@sha256:0000000000000000000000000000000000000000000000000000000000000000
+          image: docker.io/assailai/ares-updater:3.17.2@sha256:0000000000000000000000000000000000000000000000000000000000000000
           env:
             - name: ARES_UPDATE_CONTAINER
               value: "ares-agent"
@@ -161,7 +161,7 @@ spec:
             # below leaves unwritable. Point it at the emptyDir so a verify is never refused for
             # want of a cache.
             - name: HOME
-              value: "/tmp"
+              value: "/tmp"   # the updater's OWN emptyDir, which the agent cannot write
             # Fail-closed: verify the image's cosign signature before applying (CI signs published
             # images keyless via OIDC). The expected signer identity + issuer are baked into the
             # updater image; override ARES_UPDATE_COSIGN_IDENTITY / ARES_UPDATE_COSIGN_ISSUER only
@@ -180,7 +180,7 @@ spec:
             capabilities:
               drop: ["ALL"]
           volumeMounts:
-            - name: tmp
+            - name: updater-tmp
               mountPath: /tmp
             - name: data
               mountPath: /data        # reads the agent's update-target.json only
@@ -200,9 +200,13 @@ spec:
         - name: data
           persistentVolumeClaim:
             claimName: ares-agent-data
-        # Scratch space, because readOnlyRootFilesystem leaves none. One emptyDir into both
-        # containers keeps the manifest readable, and neither reads what the other writes.
-        - name: tmp
+        # Scratch space, because readOnlyRootFilesystem leaves none. ONE PER CONTAINER: the
+        # updater's HOME is /tmp, so a shared emptyDir let the target-facing agent write cosign's
+        # cache and Python's user site directory for the half that runs as root with a token able
+        # to patch this Deployment.
+        - name: agent-tmp
+          emptyDir: {}
+        - name: updater-tmp
           emptyDir: {}
         # The ServiceAccount token, projected into the updater container only (automount is off
         # above), so the target-facing agent never holds a token that can patch the Deployment.

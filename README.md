@@ -78,16 +78,29 @@ The options below just show the *shape* of what the dashboard hands you (each ne
 
 ### Option A: Docker run
 
-The dashboard's Deploy flow gives you exactly this command, filled in. Pin to a specific version
-(the deploy command shows the current release); avoid `:latest` so deploys are reproducible.
+The dashboard's Deploy flow gives you exactly this command, filled in.
 
 ```bash
+bash scripts/verify-images.sh        # cosign-verifies both images, writes their digests to .env
+. ./.env                             # ARES_AGENT_DIGEST: the digest it just checked
 docker run -d --name ares-agent \
   -e ARES_TOKEN=<your-registration-token> \
   -v ares-agent-data:/data \
   --restart unless-stopped \
-  docker.io/assailai/ares-agent:<version>
+  "$ARES_AGENT_DIGEST"
 ```
+
+The first command is not optional, and the container is started on the **digest** it verified
+rather than on the tag. A tag can be repointed by anyone who can write to the Docker Hub
+repositories, and this container is handed your registration token and a position inside your
+network, so starting one by tag means running whatever that tag names today. A digest cannot be
+repointed at all. Point it at another release with `ARES_VERSION=X.Y.Z` before the first command.
+
+It is fail-closed: a host that cannot reach ghcr.io (for cosign), Fulcio or Rekor stops here
+rather than starting something it could not check. If it fails, the report quotes cosign, and
+[When the installer cannot verify an image](#when-the-installer-cannot-verify-an-image) says what
+each error means. [Option C](#option-c-bootstrap-script) does all of this in one command and is
+the easier path if you have no checkout of this repository.
 
 Watch it enroll and come online:
 
@@ -469,7 +482,31 @@ trusts for TLS server authentication (one line of PowerShell, through WSL), stor
 `ares-agent-ca` volume, and checks again. The agent and the updater then mount that volume at
 `/certs`, so they reach Ares and verify later updates through the same proxy. Nothing changes on
 a host where the first check passes, and nothing needs configuring. The agent's trust line reads
-`/certs (1 file)`. If your inspection root rotates, re-run the install command.
+`/certs (1 file)`.
+
+It takes Windows' own verdict on each root, not the fact that the root is in the store. Every
+certificate in `LocalMachine\Root` and `CurrentUser\Root` is handed back to Windows to build a
+chain for TLS server authentication, and only the ones Windows itself accepts are exported.
+Anything in `LocalMachine\Disallowed` or `CurrentUser\Disallowed`, or marked for purposes that
+do not include server authentication, is left behind, so putting a certificate in the Root store
+is not on its own enough to make the agent trust it.
+
+**How a revoked root stops being trusted.** The volume is a copy of the Windows stores taken at
+install time, and nothing re-reads it on its own. Re-running the install command is what
+propagates a change:
+
+```bash
+curl -fsSL https://ares.assailai.com/install.sh | bash -s -- --token ares_agt_...
+```
+
+Every install re-reads the stores and rewrites the volume before it verifies anything, whether or
+not the previous install needed extra roots. So distrusting a root in Windows, then re-running
+the installer, is a bounded, repeatable way to take it away from the agent and the updater. If
+Windows reports nothing at all for TLS server authentication, the installer empties the stored
+copy rather than keeping the old one, and says so. The containers only pick the change up when
+they are recreated, which the install command does; `docker restart ares-agent ares-updater` is
+enough when the file changed but the mount did not. Until you do one of those, both containers
+are still verifying against the copy they started with.
 
 Two cases need more than the host store:
 
@@ -566,10 +603,15 @@ Settings -> Agents) rather than a moving tag, so deploys are reproducible. The `
 holds the agent's identity, so an upgrade is a pull and re-create on the new tag:
 
 ```bash
+ARES_VERSION=<new-version> bash scripts/verify-images.sh   # verify the release you are moving to
+. ./.env
 docker rm -f ares-agent
-docker pull docker.io/assailai/ares-agent:<new-version>
-# re-run the docker run command from Getting started with the new tag (the volume is reused)
+# re-run the docker run command from Getting started with "$ARES_AGENT_DIGEST" (the volume is reused)
 ```
+
+Verify before you remove the running agent, not after: if the new release cannot be verified you
+still have the old one. The upgrade starts the digest cosign checked, for the same reason the
+install does, so a repointed release tag cannot turn an upgrade into a substitution.
 
 Or with Compose: re-run `ARES_VERSION=<new-version> bash scripts/verify-images.sh` to verify that
 release and rewrite `.env`, then `docker compose pull && docker compose up -d`.
