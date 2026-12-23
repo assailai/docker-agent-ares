@@ -1,7 +1,7 @@
 """The images' pins, and what the updater's cosign build is anchored to.
 
-Nothing visible breaks when one of these goes wrong (a drifted pin still installs, a forgotten
-override still builds), so these tests are the only place it fails.
+Nothing visible breaks when one of these goes wrong (a drifted pin still installs), so these tests
+are the only place it fails.
 """
 
 from __future__ import annotations
@@ -15,7 +15,6 @@ ROOT = Path(__file__).resolve().parent.parent
 _PIN = re.compile(r"^([A-Za-z0-9_.-]+)(?:\[[^\]]*\])?==(\S+)")
 _SHA256 = "[0-9a-f]{64}"
 _GIT_SHA = "[0-9a-f]{40}"
-_SEMVER = r"v\d+\.\d+\.\d+"
 # Alpine's package index, ADDed in front of each runtime stage's `apk upgrade` so BuildKit cannot
 # serve that upgrade from a cache built before Alpine published the fix (ARES-2157)
 _APK_INDEX_URL = "https://dl-cdn.alpinelinux.org/alpine/latest-stable/main/x86_64/APKINDEX.tar.gz"
@@ -194,25 +193,14 @@ def test_the_cosign_toolchain_is_pinned_and_cannot_fetch_another() -> None:
     assert "GOTOOLCHAIN=local" in dockerfile
 
 
-def test_the_compress_override_only_runs_while_upstream_ships_the_vulnerable_version() -> None:
-    # given the override's two versions and where the guard and the `go get` sit
+def test_cosign_is_built_from_the_dependencies_its_tag_locked() -> None:
+    # given the updater Dockerfile
     dockerfile = _updater_dockerfile()
-    upstream = re.search(
-        pattern=rf"^ARG COSIGN_COMPRESS_UPSTREAM=({_SEMVER})$", string=dockerfile, flags=re.M
-    )
-    override = re.search(
-        pattern=rf"^ARG COSIGN_COMPRESS_OVERRIDE=({_SEMVER})$", string=dockerfile, flags=re.M
-    )
-    guard_at = dockerfile.find('"${upstream}" != "${COSIGN_COMPRESS_UPSTREAM}"')
-    override_at = dockerfile.find(
-        'go get "github.com/klauspost/compress@${COSIGN_COMPRESS_OVERRIDE}"'
-    )
 
-    # then upstream's version is checked before it is raised: a cosign that already ships something
-    # else must fail the build, or a later COSIGN_VERSION bump keeps the override (and may
-    # downgrade compress)
-    assert upstream and override, "the compress override's versions are not pinned"
-    assert 0 <= guard_at < override_at, "the override is not guarded, or the guard runs after it"
+    # then no step edits cosign's go.mod, and the build refuses to: a dependency raised here by
+    # hand outlives the release that needed it, and can later downgrade what upstream ships
+    assert not re.search(r"\bgo (?:get|mod)\b", dockerfile)
+    assert "go build -mod=readonly" in dockerfile
 
 
 def test_the_image_runs_the_cosign_it_built() -> None:

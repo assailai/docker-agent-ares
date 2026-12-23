@@ -344,18 +344,19 @@ changeable from its panel afterwards. It is on by default, which is the behaviou
 Turn it off when the estate should not see a probe of its private space every
 `ARES_REACH_REFRESH_SECONDS`:
 
-- The agent still discovers what it can reach **once**, at install, so Ares has something to scan.
-- It then stops looking on its own. The answer is stored with the agent's identity in `/data`, so a
-  restart or an update reuses it instead of probing again, and the agent keeps reporting it and
-  dialling it through the tunnel.
-- Ares stops starting scans of networks the agent reports after that, and **Rescan** in the
-  dashboard still scans everything in the agent's scope whenever you press it.
-- Turning the setting back on is followed within one heartbeat: if the stored answer is older than
-  `ARES_REACH_REFRESH_SECONDS`, the agent looks again straight away.
+- The agent probes nothing, **not even at install**. It reports the networks it is attached to and
+  has routes for, which it reads from the kernel without sending a packet. A new agent waits for its
+  first answered heartbeat before it looks at all, so the setting is known before any probe.
+- Networks an earlier probe found are kept. They are stored with the agent's identity in `/data`,
+  so a restart or an update keeps reporting them and dialling them through the tunnel.
+- Ares starts no scan on its own, the one at install included. **Rescan** in the dashboard scans
+  everything in the agent's scope whenever you press it.
+- Turning the setting on is followed within one heartbeat: an agent that has never probed, or whose
+  last probe is older than `ARES_REACH_REFRESH_SECONDS`, looks straight away.
 
 The agent reads the setting on every heartbeat, and keeps the last value it was told if the control
-plane does not send one. Agents older than 3.11 do not know the setting and go on probing on their
-own cadence; Ares says so next to the setting. For one of those, `ARES_REACH_REFRESH_SECONDS=0` on
+plane does not send one. Agents from 3.11 to 3.17 follow it after one probe at install. Agents older
+than 3.11 do not know the setting and go on probing on their own cadence; Ares says so next to the setting. For one of those, `ARES_REACH_REFRESH_SECONDS=0` on
 the container limits it to one probe each time it starts.
 
 ### Hosts added by hand

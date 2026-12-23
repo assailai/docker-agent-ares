@@ -2,8 +2,8 @@
 
 The setting exists because a customer saw the agent probe their whole private address space every
 six hours (about half a million TCP connects a pass) and asked for it to stop. So these pin the
-traffic, not the bookkeeping: with the setting off, a restart sends nothing, an install sends one
-probe and no more, and turning it back on resumes within a beat. They also pin the two ways the
+traffic, not the bookkeeping: with the setting off nothing is sent, at install or on a restart, and
+turning it on resumes within a beat. They also pin the two ways the
 setting must NOT move: a control plane that never sends it, and one that sends something malformed.
 """
 
@@ -48,7 +48,11 @@ def _attached_only(_scope: str) -> list[str]:
 
 @pytest.fixture
 def _reach_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    """The default "reachable" scope, a state file in tmp, and nothing left over between tests."""
+    """The default "reachable" scope, a state file in tmp, nothing left over between tests, and a
+    heartbeat already answered, as preflight leaves it."""
+    answered = asyncio.Event()
+    answered.set()
+    monkeypatch.setattr(main, "_beat_answered", answered)
     monkeypatch.setattr(main.settings, "scan_scope", "reachable")
     monkeypatch.setattr(main.settings, "networks", "")
     monkeypatch.setattr(main.settings, "reach_probe", True)
@@ -60,9 +64,12 @@ def _reach_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
 
 
 def _counting_discover(monkeypatch: pytest.MonkeyPatch, answer: list[str]) -> dict[str, int]:
+    """Count the looks that probe. One that does not finds only the attached network."""
     probes = {"n": 0}
 
-    async def _discover(**_kwargs: object) -> list[str]:
+    async def _discover(*, probe: bool, **_kwargs: object) -> list[str]:
+        if not probe:
+            return [_ATTACHED]
         probes["n"] += 1
         return answer
 
@@ -135,11 +142,11 @@ async def test_off_with_a_stored_answer_sends_nothing_and_still_publishes_it(
 
 
 @pytest.mark.usefixtures("_reach_env")
-async def test_off_with_nothing_stored_probes_exactly_once_and_keeps_the_answer(
+async def test_off_at_install_probes_nothing_and_reports_what_the_kernel_knows(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # given rescans off on a fresh install; when days pass; then it probes once, because every
-    # install gets one discovery, and saves that answer beside the setting for the next restart
+    # given rescans off on a fresh install; when days pass; then nothing is probed, not even once,
+    # and the attached and routed networks are still reported so Rescan has something to scan
     probes = _counting_discover(monkeypatch, _FOUND)
     _clock(monkeypatch=monkeypatch, advance=10 * _INTERVAL, ticks=5)
     state = AgentState(agent_id="a1", agent_token="agtk-1", auto_rescan=False)
@@ -147,11 +154,61 @@ async def test_off_with_nothing_stored_probes_exactly_once_and_keeps_the_answer(
     with pytest.raises(asyncio.CancelledError):
         await main._redetect_loop(state, _FakeTunnel())
 
-    assert probes["n"] == 1
+    assert probes["n"] == 0
+    assert main._reachable["networks"] == [_ATTACHED]
     kept = load_state(main.settings.state_path)
-    assert kept.stored_detection(_SCOPE) == _FOUND
-    assert kept.reach_probed_at is not None
-    assert kept.auto_rescan is False
+    assert kept.stored_detection(_SCOPE) == [_ATTACHED]
+    assert kept.reach_probed_at is None
+
+
+@pytest.mark.usefixtures("_reach_env")
+@pytest.mark.parametrize("interval", [_INTERVAL, 0])
+async def test_turning_rescans_on_after_an_install_with_them_off_makes_the_first_probe(
+    monkeypatch: pytest.MonkeyPatch, interval: int
+) -> None:
+    # given an install with rescans off, single pass or not; when the dashboard turns them on; then
+    # the probe the install never made is made on the next tick
+    monkeypatch.setattr(main.settings, "reach_refresh_seconds", interval)
+    probes = _counting_discover(monkeypatch, _FOUND)
+    state = AgentState(agent_id="a1", agent_token="agtk-1", auto_rescan=False)
+
+    def _switch_on(tick: int) -> None:
+        if tick == 2:
+            assert probes["n"] == 0
+            main._apply_auto_rescan(True, state=state)
+
+    _clock(monkeypatch=monkeypatch, advance=_TICK, ticks=4, on_tick=_switch_on)
+
+    with pytest.raises(asyncio.CancelledError):
+        await main._redetect_loop(state, _FakeTunnel())
+
+    assert probes["n"] == 1
+    assert main._reachable["networks"] == _FOUND
+
+
+@pytest.mark.usefixtures("_reach_env")
+@pytest.mark.parametrize(("setting", "expected"), [(False, 0), (True, 1), (None, 1)])
+async def test_a_new_agent_probes_nothing_until_a_beat_is_answered(
+    monkeypatch: pytest.MonkeyPatch, setting: bool | None, expected: int
+) -> None:
+    # given a fresh install whose preflight beat failed, so the setting is unknown; when the first
+    # beat is answered three ticks later; then nothing was probed before it, and what happens next
+    # follows it. A control plane too old to send the setting reads as on, as it always has.
+    monkeypatch.setattr(main, "_beat_answered", asyncio.Event())
+    probes = _counting_discover(monkeypatch, _FOUND)
+    state = AgentState(agent_id="a1", agent_token="agtk-1")
+
+    def _answer(tick: int) -> None:
+        if tick == 3:
+            assert probes["n"] == 0
+            main._apply_auto_rescan(setting, state=state)
+
+    _clock(monkeypatch=monkeypatch, advance=_TICK, ticks=6, on_tick=_answer)
+
+    with pytest.raises(asyncio.CancelledError):
+        await main._redetect_loop(state, _FakeTunnel())
+
+    assert probes["n"] == expected
 
 
 @pytest.mark.usefixtures("_reach_env")
@@ -229,7 +286,7 @@ async def test_an_answer_stored_under_another_scope_is_not_reused(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     # given rescans off and an answer stored with the active probe off; when the agent starts with
-    # it on; then that answer is neither published nor trusted, and it probes once as on install
+    # it on; then that answer is neither published nor trusted, and it looks again without probing
     probes = _counting_discover(monkeypatch, _FOUND)
     _clock(monkeypatch=monkeypatch, advance=10 * _INTERVAL, ticks=3)
     tunnel = _FakeTunnel()
@@ -242,9 +299,9 @@ async def test_an_answer_stored_under_another_scope_is_not_reused(
     with pytest.raises(asyncio.CancelledError):
         await main._redetect_loop(state, tunnel)
 
-    assert probes["n"] == 1
-    assert tunnel.widened == [_FOUND]
-    assert state.stored_detection(_SCOPE) == _FOUND
+    assert probes["n"] == 0
+    assert tunnel.widened == [[_ATTACHED]]
+    assert state.stored_detection(_SCOPE) == [_ATTACHED]
 
 
 @pytest.mark.usefixtures("_reach_env")
@@ -263,7 +320,7 @@ async def test_a_failed_first_probe_is_retried_on_the_interval_not_every_tick(
     _clock(monkeypatch=monkeypatch, advance=_TICK, ticks=20)
 
     with pytest.raises(asyncio.CancelledError):
-        await main._redetect_loop(AgentState(auto_rescan=False), _FakeTunnel())
+        await main._redetect_loop(AgentState(auto_rescan=True), _FakeTunnel())
 
     assert attempts["n"] == 1
 
