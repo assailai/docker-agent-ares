@@ -39,9 +39,9 @@ IMAGE="${ARES_IMAGE:-docker.io/assailai/ares-agent:${ARES_VERSION:-3.18.0}}"
 UPDATER_IMAGE="${ARES_UPDATER_IMAGE:-docker.io/assailai/ares-updater:${ARES_VERSION:-3.18.0}}"
 # cosign, to check both images before either one runs. By DIGEST, and from Sigstore rather than
 # from our own updater image: a substituted ares-updater must not be the thing that vouches for
-# itself. v3.1.4, the version Dockerfile.updater builds from source; the same digest is served from
-# gcr.io/projectsigstore/cosign. ARES_COSIGN_IMAGE points this at an internal mirror - it changes
-# WHICH cosign runs, never WHETHER one does.
+# itself. This is Sigstore's own v3.1.4 image, not the build in Dockerfile.updater; the same digest
+# is served from gcr.io/projectsigstore/cosign. ARES_COSIGN_IMAGE points this at an internal
+# mirror - it changes WHICH cosign runs, never WHETHER one does.
 COSIGN_IMAGE="${ARES_COSIGN_IMAGE:-ghcr.io/sigstore/cosign/cosign@sha256:0f06154836d2de34f887a5c273506d52ca43edaa1d9e53e6510fa78a48f69c2d}"
 # Must stay identical to UpdaterSettings.cosign_identity / cosign_issuer; tests/test_bootstrap.py
 # fails if they drift. refs/heads/main only: a tag ref is not protected (ARES-2327).

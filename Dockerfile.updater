@@ -9,33 +9,25 @@
 # cosign verifies the target image's signature (the root of trust) before applying, so every
 # auto-update trusts this binary's answer.
 #
-# v3.1.4, not the last v2: scanned on 2026-10-29, v2.6.5 still carried 37 fixable High/Critical
-# findings in its Go dependencies and v3.1.4 none. Checked against verify.py before the move: the
-# same arguments verify the signatures CI produces, `--output json` keeps the shape
-# _verified_digest reads, and a wrong signer or an unsigned image is still refused.
+# v3, not the last v2: scanned on 2026-10-29, v2.6.5 still carried 37 fixable High/Critical
+# findings in its Go dependencies.
 #
-# built from source for now (ARES-2046): the v3.1.4 release compiles in klauspost/compress
-# v1.20.1, which has GO-2026-6865 (a zstd panic, fixed in v1.20.2), and docker-build.yml refuses a
-# fixable High. On 2026-11-07 no cosign release had the fix yet.
+# built from source for now (ARES-2046): the v3.1.7 release is compiled with go1.27.3, whose
+# standard library has four High findings that 1.27.5 fixes (GO-2026-7037, 7038, 7051, 7052), and
+# docker-build.yml refuses a fixable High. On 2026-12-23 no cosign release was built with a fixed
+# Go. Once one is, drop this stage and download the release, checked against cosign_checksums.txt.
 #
 # instead of the release checksum we have the tag's commit (a moved tag fails the clone check), a
-# toolchain pinned by digest that cannot fetch another, and sum.golang.org checking the two go.sum
-# lines `go get` adds.
-#
-# the go.mod check below fails the build once upstream ships anything but COSIGN_COMPRESS_UPSTREAM,
-# so bumping COSIGN_VERSION cannot keep a stale override, or downgrade a newer compress. When that
-# happens, drop this stage and download the release again, checked against cosign_checksums.txt
-# (see this file before ARES-2046).
+# toolchain pinned by digest that cannot fetch another, and upstream's own go.sum, which
+# `-mod=readonly` will not let the build change.
 #
 # built on $BUILDPLATFORM and cross-compiled with CGO off, so arm64 needs no emulated Go build and
 # the static binary runs on alpine.
-FROM --platform=$BUILDPLATFORM golang:1.27.3-alpine@sha256:fa3d596898d9f126af7c01d14ee7597bab3f39cccf392ef36b69fe77cd681f18 AS cosign
+FROM --platform=$BUILDPLATFORM golang:1.27.5-alpine@sha256:8a75a689dd0c842764e6df05ff6d8a06fd2c2824f3668352f747bef28e6b39fa AS cosign
 ARG TARGETOS
 ARG TARGETARCH
-ARG COSIGN_VERSION=v3.1.4
-ARG COSIGN_COMMIT=0e48502cf5ef34e2e60bbd3617aa19945712f705
-ARG COSIGN_COMPRESS_UPSTREAM=v1.20.1
-ARG COSIGN_COMPRESS_OVERRIDE=v1.20.3
+ARG COSIGN_VERSION=v3.1.7
+ARG COSIGN_COMMIT=b885999ed48e497e2d8992e9bb89a3b69eedf687
 ENV CGO_ENABLED=0 \
     GOTOOLCHAIN=local
 RUN apk add --no-cache git \
@@ -47,24 +39,15 @@ RUN apk add --no-cache git \
          exit 1; \
        fi
 WORKDIR /src
-RUN --mount=type=cache,target=/go/pkg/mod \
-    upstream="$(awk '$1 == "github.com/klauspost/compress" { print $2 }' go.mod)" \
-    && if [ "${upstream}" != "${COSIGN_COMPRESS_UPSTREAM}" ]; then \
-         echo "cosign ${COSIGN_VERSION} ships klauspost/compress ${upstream:-none}, not" \
-              "${COSIGN_COMPRESS_UPSTREAM}: drop this override and go back to the" \
-              "checksum-verified release download (see the comment above)" >&2; \
-         exit 1; \
-       fi \
-    && go get "github.com/klauspost/compress@${COSIGN_COMPRESS_OVERRIDE}"
 # the version flags are the ones cosign's own Makefile sets, so `cosign version` names the tag and
-# its commit; it reports v3.1.4+dirty, because go.mod is not upstream's
+# its commit
 RUN --mount=type=cache,target=/go/pkg/mod \
     --mount=type=cache,target=/root/.cache/go-build \
-    GOOS="${TARGETOS}" GOARCH="${TARGETARCH}" go build -trimpath \
+    GOOS="${TARGETOS}" GOARCH="${TARGETARCH}" go build -mod=readonly -trimpath \
       -ldflags "-buildid= -s -w \
         -X sigs.k8s.io/release-utils/version.gitVersion=${COSIGN_VERSION} \
         -X sigs.k8s.io/release-utils/version.gitCommit=${COSIGN_COMMIT} \
-        -X sigs.k8s.io/release-utils/version.gitTreeState=dirty" \
+        -X sigs.k8s.io/release-utils/version.gitTreeState=clean" \
       -o /out/cosign ./cmd/cosign
 
 # python 3.12.16 on alpine 3.24, by the multi-arch index digest so the registry cannot decide the
