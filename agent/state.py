@@ -54,7 +54,8 @@ class AgentState:
     detected_networks: list[str] | None = None
     detected_scope: str | None = None
     # when reachability was last probed, successfully or not, in epoch seconds. Wall clock rather
-    # than monotonic because it has to mean the same thing after a restart.
+    # than monotonic because it has to mean the same thing after a restart. None with an answer
+    # stored means that answer came from the routing table alone, with automatic rescans off.
     reach_probed_at: float | None = None
 
     def __post_init__(self) -> None:

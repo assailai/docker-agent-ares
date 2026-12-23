@@ -737,7 +737,7 @@ async def test_redetect_publishes_reachable_networks_and_widens_the_tunnel(
     monkeypatch.setattr(main.settings, "data_dir", tmp_path)
     monkeypatch.setitem(main._reachable, "networks", [])
 
-    await main._redetect_loop(AgentState(), _FakeTunnel())
+    await main._redetect_loop(AgentState(auto_rescan=True), _FakeTunnel())
 
     assert main._reachable["networks"] == ["172.23.0.0/16", "10.20.0.0/16"]
     assert widened == [["172.23.0.0/16", "10.20.0.0/16"]]

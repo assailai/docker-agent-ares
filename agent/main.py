@@ -116,6 +116,10 @@ _cadence = {"heartbeat": 30, "poll": 5}
 # scan can be raced against it without polling. Module state for the same reason _cadence is. An
 # Event binds to the first loop that waits on it, which is the one serving loop the agent runs.
 _paused = asyncio.Event()
+
+# Set once any heartbeat has been answered, so the reachability loop can tell "the dashboard has not
+# said yet" from "this control plane is too old to say". See _redetect_loop.
+_beat_answered = asyncio.Event()
 # the control plane's AgentMode.PAUSED, as it arrives on the heartbeat's operational_mode.
 _PAUSED_MODE = "paused"
 # captured at import (process start) so heartbeats can report uptime since connect.
@@ -296,14 +300,14 @@ def _log_repeated_failure(what: str, failures: int, exc: Exception) -> None:
         logger.debug("%s failed (attempt %d): %s", what, failures, _reason(exc))
 
 
-async def _resolve_networks() -> list[str]:
+async def _resolve_networks(*, probe: bool = True) -> list[str]:
     """The CIDRs this agent advertises and scans, from whichever source the operator chose.
 
     ARES_NETWORKS wins outright: an explicit list is a decision, and nothing should widen or
     second-guess it. Otherwise the configured scope decides, and the default one (``reachable``)
     adds the routing table, the neighbour table and an active probe of private space on top of the
     attached subnets, so an agent finds the 10.x estate it can reach rather than only the /16 its
-    own interface sits in.
+    own interface sits in. ``probe=False`` leaves that last source out, so nothing is sent.
 
     Never raises: discovery is best-effort, and an agent that cannot work out its networks must
     still enroll (it can be given them in the dashboard) rather than fail to start.
@@ -316,7 +320,7 @@ async def _resolve_networks() -> list[str]:
         return attached
     return await reachability.discover(
         attached=attached,
-        probe=settings.reach_probe,
+        probe=probe and settings.reach_probe,
         concurrency=_scan_limits["reach_concurrency"],
         budget_seconds=settings.reach_budget_seconds,
         timeout=settings.scan_discovery_timeout,
@@ -913,6 +917,7 @@ def _apply_auto_rescan(value: object, *, state: AgentState) -> None:
     on nor off. Stored with the identity so it holds across a restart, including one whose
     preflight beat fails; the reachability loop reads it on its next tick.
     """
+    _beat_answered.set()
     if not isinstance(value, bool) or value == state.auto_rescan:
         return
     was_on = state.auto_rescan_on
@@ -928,8 +933,8 @@ def _apply_auto_rescan(value: object, *, state: AgentState) -> None:
         )
     else:
         logger.info(
-            "Automatic rescans turned off from the dashboard: keeping the networks already found "
-            "and not probing again until they are turned back on."
+            "Automatic rescans turned off from the dashboard: not probing for reachable networks "
+            "until they are turned back on. Networks already found are kept."
         )
 
 
@@ -1017,20 +1022,24 @@ def _publish_reachable(networks: list[str], tunnel: TunnelManager | None) -> Non
         tunnel.set_networks(networks)
 
 
-async def _probe_reachable(state: AgentState, tunnel: TunnelManager | None, *, scope: str) -> None:
+async def _look_for_reachable(
+    state: AgentState, tunnel: TunnelManager | None, *, scope: str, probe: bool
+) -> None:
     """One pass of reachability discovery: publish the answer and store it with the identity.
 
-    The attempt is stamped whether or not it worked, so a probe that keeps failing is retried on the
-    refresh interval rather than on every tick (see agent.reach_schedule).
+    A probe is stamped whether or not it worked, so one that keeps failing is retried on the refresh
+    interval rather than on every tick (see agent.reach_schedule). A look without one is not
+    stamped: the first probe is still owed, and is made when automatic rescans are turned on.
     """
     try:
-        networks: list[str] | None = await _resolve_networks()
+        networks: list[str] | None = await _resolve_networks(probe=probe)
     except asyncio.CancelledError:
         raise
     except Exception as exc:  # noqa: BLE001 - a failed re-detect keeps the previous answer
         logger.debug("reachability re-detection failed: %s", exc)
         networks = None
-    state.reach_probed_at = time.time()
+    if probe:
+        state.reach_probed_at = time.time()
     if networks is not None:
         state.detected_networks = networks
         state.detected_scope = scope
@@ -1048,9 +1057,11 @@ async def _redetect_loop(state: AgentState, tunnel: TunnelManager | None = None)
     agent keeps its token and never registers again), so a VLAN or a route that appeared six months
     into an install would otherwise stay invisible for as long as the container lives.
 
-    Unless the dashboard's "Rescan automatically" setting is off. Then the first answer is the only
-    one: it is stored with the identity and reused on every restart, so an estate that does not want
-    its private space probed every six hours gets one probe, at install, and no more. When to look
+    Unless the dashboard's "Rescan automatically" setting is off. Then nothing is probed, not even
+    at install (ARES-2621): the agent reports the networks it is attached to and has routes for,
+    which it reads from the kernel without sending anything, and an answer an earlier probe found is
+    reused. So an agent that has never been told the setting waits for the first answered beat
+    before it looks, rather than probing an estate whose operator had already said no. When to look
     next is agent.reach_schedule's decision, asked on every heartbeat tick, so a change in the
     dashboard is followed within a beat. A probe already running is left to finish.
 
@@ -1070,12 +1081,20 @@ async def _redetect_loop(state: AgentState, tunnel: TunnelManager | None = None)
         # everything the agent found before. Without it the tunnel would be held to the attached
         # subnets until a probe that, with rescans off, never comes.
         _publish_reachable(stored, tunnel)
-    if state.auto_rescan_on or stored is None:
+    while state.auto_rescan is None and not _beat_answered.is_set():
+        await asyncio.sleep(_cadence["heartbeat"])
+    if state.auto_rescan_on:
         logger.info(
             "Discovering reachable networks in the background (routes, neighbours%s).",
             ", and a probe of private space" if settings.reach_probe else "",
         )
-        await _probe_reachable(state=state, tunnel=tunnel, scope=scope)
+        await _look_for_reachable(state=state, tunnel=tunnel, scope=scope, probe=True)
+    elif stored is None or state.reach_probed_at is None:
+        logger.info(
+            "Automatic rescans are off: reporting the networks this machine is attached to and has "
+            "routes for, and probing nothing."
+        )
+        await _look_for_reachable(state=state, tunnel=tunnel, scope=scope, probe=False)
     else:
         logger.info(
             "Automatic rescans are off: reusing the %d reachable network(s) found earlier rather "
@@ -1083,18 +1102,17 @@ async def _redetect_loop(state: AgentState, tunnel: TunnelManager | None = None)
             len(stored),
         )
     interval = settings.reach_refresh_seconds
-    if interval <= 0:
-        return  # a single pass was asked for: the first answer is the only answer
+    if interval <= 0 and state.reach_probed_at is not None:
+        return  # a single pass was asked for, and it has been made
     while True:
         delay = reach_schedule.probe_delay(
             auto_rescan=state.auto_rescan_on,
-            has_result=state.stored_detection(scope) is not None,
             probed_at=state.reach_probed_at,
             now=time.time(),
             interval=interval,
         )
         if delay == 0:
-            await _probe_reachable(state=state, tunnel=tunnel, scope=scope)
+            await _look_for_reachable(state=state, tunnel=tunnel, scope=scope, probe=True)
             continue
         tick = _cadence["heartbeat"]
         await asyncio.sleep(tick if delay is None else min(delay, tick))
