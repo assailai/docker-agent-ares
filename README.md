@@ -260,13 +260,17 @@ HUB="$REGION-docker.pkg.dev/$PROJECT/ares-docker-hub"
 # who the agent runs as, its token, and a private bucket for its identity
 AGENT_SA="ares-agent@$PROJECT.iam.gserviceaccount.com" BUCKET="$PROJECT-ares-agent"
 gcloud iam service-accounts create ares-agent
-printf %s "$ARES_TOKEN" | gcloud secrets create ares-agent-token --data-file=-
+gcloud secrets create ares-agent-token
+printf %s "$ARES_TOKEN" | gcloud secrets versions add ares-agent-token --data-file=-
 gcloud secrets add-iam-policy-binding ares-agent-token \
   --member "serviceAccount:$AGENT_SA" --role roles/secretmanager.secretAccessor
 gcloud storage buckets create "gs://$BUCKET" --location "$REGION" \
   --uniform-bucket-level-access --public-access-prevention --soft-delete-duration 0
 gcloud storage buckets add-iam-policy-binding "gs://$BUCKET" \
   --member "serviceAccount:$AGENT_SA" --role roles/storage.objectUser
+# it holds the agent's own login, which everybody who can view the project could otherwise read
+gcloud storage buckets remove-iam-policy-binding "gs://$BUCKET" \
+  --member "projectViewer:$PROJECT" --role roles/storage.legacyObjectReader
 
 gcloud run worker-pools deploy ares-agent --region "$REGION" \
   --image "$HUB/${ARES_AGENT_DIGEST#docker.io/}" --service-account "$AGENT_SA" \
@@ -280,8 +284,10 @@ gcloud run worker-pools deploy ares-agent --region "$REGION" \
 Watch it come online with
 `gcloud run worker-pools logs read ares-agent --region "$REGION"`.
 
-Keep `--instances 1`: two instances would be two agents sharing one identity. The `uid` and `gid`
-are the user the image runs as, and without them the agent cannot write its identity.
+If the bucket cannot be created because somebody else has that name, stop and choose another
+`BUCKET`: the agent keeps its login there. Keep `--instances 1`: two instances would be two agents
+sharing one identity. The `uid` and `gid` are the user the image runs as, and without them the agent
+cannot write its identity.
 
 **Auto-update** is a second worker pool. It has its own service account because containers that
 share one share its rights, and the agent must not be able to replace its own image. Leave this
@@ -312,7 +318,15 @@ done
 ```
 
 - **Updating by hand:** verify the new release and set `HUB` as above, then `gcloud run worker-pools
-  update ares-agent --region "$REGION" --image "$HUB/${ARES_AGENT_DIGEST#docker.io/}"`.
+  update ares-agent --region "$REGION" --image "$HUB/${ARES_AGENT_DIGEST#docker.io/}"`. If you run
+  `ares-updater`, move it first, the same way with `$ARES_UPDATER_DIGEST`: left on an older release, it
+  takes the agent back to the last one it installed itself.
+- **An updater that keeps crashing** after it has updated itself stays that way, because Cloud Run has
+  already stopped the one before it. The agent is not affected. Find the previous revision with
+  `gcloud run worker-pools revisions list --worker-pool ares-updater --region "$REGION"`, and give its
+  image to `gcloud run worker-pools update ares-updater --region "$REGION" --image`.
+- **One agent per project:** the names above are fixed, so installing again with another token replaces
+  the agent that is there.
 - **`toomanyrequests`** on a deploy is Docker Hub limiting anonymous downloads. Try again later, or
   give the `ares-docker-hub` repository a Docker Hub login.
 - **What it finds:** the /16 its own subnet is in, and any other private network that answers its
@@ -335,13 +349,17 @@ done
 To remove it all:
 
 ```bash
+(
+PROJECT=<project-id> REGION=<region>
+export CLOUDSDK_CORE_PROJECT="$PROJECT" CLOUDSDK_CORE_DISABLE_PROMPTS=1
 gcloud run worker-pools delete ares-updater --region "$REGION"
 gcloud run worker-pools delete ares-agent --region "$REGION"
-gcloud storage rm --recursive "gs://$BUCKET"
+gcloud storage rm --recursive "gs://$PROJECT-ares-agent"
 gcloud secrets delete ares-agent-token
 gcloud artifacts repositories delete ares-docker-hub --location "$REGION"
-gcloud iam service-accounts delete "$UPDATER_SA"
-gcloud iam service-accounts delete "$AGENT_SA"
+gcloud iam service-accounts delete "ares-updater@$PROJECT.iam.gserviceaccount.com"
+gcloud iam service-accounts delete "ares-agent@$PROJECT.iam.gserviceaccount.com"
+)
 ```
 
 ### Reading the cluster's API (optional)

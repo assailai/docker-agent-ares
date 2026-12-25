@@ -70,7 +70,7 @@ PROBE_PORTS: tuple[int, ...] = (443, 80, 22, 445, 3389)
 #: gateways live in practically every network anyone has ever built.
 SPARSE_OCTETS: tuple[int, ...] = (1, 254)
 
-#: The same on Google Cloud Run. Google keeps both ends of every subnet for itself and answers on
+#: the same on Google Cloud Run. Google keeps both ends of every subnet for itself and answers on
 #: neither, and gives the first machine .2. The ends stay, for what is routed in from elsewhere.
 CLOUD_RUN_SPARSE_OCTETS: tuple[int, ...] = (1, 2, 254)
 

@@ -163,7 +163,7 @@ create_target() {
     --metadata "startup-script=mkdir -p /srv/e2e; echo reached-the-target > /srv/e2e/index.html; cd /srv/e2e; python3 -m http.server 8080"
 }
 
-# Public, as Ares is, and holding nothing: the agent has no Google identity to call it with.
+# public, as Ares is, and holding nothing: the agent has no Google identity to call it with.
 # --no-invoker-iam-check rather than --allow-unauthenticated, which an organization that shares
 # only with its own domain refuses.
 create_ares() {
@@ -174,7 +174,7 @@ create_ares() {
     --timeout 3600 --no-invoker-iam-check
 }
 
-# A throwaway docker config, so the registry login never reaches the operator's own.
+# a throwaway docker config, so the registry login never reaches the operator's own.
 log_in_to_registry() {
   DOCKER_HOST="$(docker context inspect --format '{{.Endpoints.docker.Host}}')"; export DOCKER_HOST
   mkdir -p "$T/docker"
@@ -188,7 +188,7 @@ push_agent() {
   docker buildx build --platform linux/amd64 --push -t "$REGISTRY/ares-agent:checkout" "$REPO_DIR"
 }
 
-# This checkout's updater, a copy of the newer agent, and two bad releases beside it: one that
+# this checkout's updater, a copy of the newer agent, and two bad releases beside it: one that
 # exits as soon as it starts, and one that starts and never says anything.
 push_images() {
   log_in_to_registry
@@ -229,7 +229,7 @@ together \
   "g compute networks subnets create $N-target --network $N --region $REGION --range $TARGET_RANGE" \
   "g compute firewall-rules create $N --network $N --allow tcp:22,tcp:8080 --source-ranges $AGENT_RANGE" \
   "g dns managed-zones create $N --dns-name $N.internal. --visibility private --networks $N --description e2e && g dns record-sets create target.$N.internal. --zone $N --type A --ttl 60 --rrdatas $TARGET_IP" \
-  "g storage buckets add-iam-policy-binding gs://$BUCKET --member serviceAccount:$AGENT_SA --role roles/storage.objectUser && g storage buckets add-iam-policy-binding gs://$BUCKET --member serviceAccount:$UPDATER_SA --role roles/storage.objectViewer" \
+  "g storage buckets add-iam-policy-binding gs://$BUCKET --member serviceAccount:$AGENT_SA --role roles/storage.objectUser && g storage buckets add-iam-policy-binding gs://$BUCKET --member serviceAccount:$UPDATER_SA --role roles/storage.objectViewer && g storage buckets remove-iam-policy-binding gs://$BUCKET --member projectViewer:$PROJECT --role roles/storage.legacyObjectReader" \
   "g secrets add-iam-policy-binding $N-token --member serviceAccount:$AGENT_SA --role roles/secretmanager.secretAccessor" \
   "g secrets add-iam-policy-binding $ARES --member serviceAccount:$ARES_SA --role roles/secretmanager.secretAccessor"
 if [ "$ONLY" = agent ]; then together create_target create_ares push_agent
@@ -275,7 +275,7 @@ if [ "$ONLY" != agent ]; then
     "image.startswith('$HUB/assailai/ares-agent@sha256:') and notes == {'agent-release': '$TO'}" || true
   eventually 60 "the agent is on $TO, as itself" "s['last_beat']['version'] == '$TO' and s['registrations'] == 1" || true
 
-  # From here on nothing is signed: this checkout's updater is not a release yet, and the bad
+  # from here on nothing is signed: this checkout's updater is not a release yet, and the bad
   # releases never will be. The updater that undoes them below is the one that arrives here.
   step "The updater moves itself"
   together \
@@ -289,12 +289,18 @@ if [ "$ONLY" != agent ]; then
     tell "{\"target\": \"$version\"}"
     if pool_shows 300 "$AGENT" "the updater tries $version" "image == '$REGISTRY/ares-agent:$version'"; then
       since="$(date +%s)"
-      pool_shows 540 "$AGENT" "$TO is back, with nothing left recorded about $version" \
+      if [ "$version" = 9.9.2 ]; then
+        echo "  replacing the updater while it waits, as Google does for maintenance"
+        sleep 45; g run worker-pools update "$UPDATER" --region "$REGION" --update-env-vars E2E_REPLACED=1 >/dev/null 2>&1
+      fi
+      pool_shows 720 "$AGENT" "$TO is back, with nothing left recorded about $version" \
         "image == '$REGISTRY/ares-agent:$TO' and notes == {'agent-release': '$TO'}" || true
       eventually 120 "the agent is heartbeating again, as itself" "s['last_beat']['at'] > $since + 60 and s['last_beat']['version'] == '$TO' and s['registrations'] == 1" || true
     fi
   done
-  echo "  the updater's own account:"; logs "$UPDATER" 25
+  account="$(logs "$UPDATER" 40)"; echo "  the updater's own account:"; echo "$account"
+  if grep -q "taking up the unfinished move" <<<"$account"; then ok "the last one by the updater that replaced the one waiting"
+  else bad "the replacement updater did not take up the move"; fi
 fi
 
 echo; echo "e2e_cloudrun: $PASS passed, $FAIL failed"

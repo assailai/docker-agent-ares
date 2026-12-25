@@ -19,7 +19,6 @@ import pytest
 from updater import cloudrun, dockerd, main, verify
 from updater.backend import (
     AGENT_RELEASE_KEY,
-    ROLLBACK_DEADLINE_KEY,
     ROLLBACK_IMAGES_KEY,
     ROLLBACK_RELEASE_KEY,
     Role,
@@ -310,6 +309,34 @@ def test_a_rollout_cloud_run_calls_failed_is_put_back_at_once(make) -> None:
     assert run.now - started < 60
 
 
+def test_one_failed_read_does_not_end_the_wait(make) -> None:
+    # given Cloud Run failing to answer once while the new agent comes up
+    run = make()
+    fails_at = run.now + 20
+
+    def blip() -> None:
+        run.refuse = {("GET", "ares-agent"): 503} if run.now == fails_at else {}
+
+    run.on_sleep = blip
+
+    assert CloudRunBackend().apply(run.settings(), UpdatePlan(agent=_NEW, release="3.19.0")) is True
+    assert run.pool("ares-agent")["annotations"][AGENT_RELEASE_KEY] == "3.19.0"
+
+
+def test_a_pool_whose_last_deploy_failed_is_reported_once(
+    make, caplog: pytest.LogCaptureFixture
+) -> None:
+    # given an operator's mistyped image: the old revision still runs, so nothing else looks wrong
+    failed = {"type": "Ready", "state": "CONDITION_FAILED"}
+    run = make(agent=_pool("ares-agent", _OLD, generation="2", terminalCondition=failed))
+    backend = CloudRunBackend()
+
+    for _ in range(3):
+        assert backend.running_image(run.settings()) is None
+
+    assert caplog.text.count("the last deploy of worker pool ares-agent failed") == 1
+
+
 @pytest.mark.parametrize("theirs_works", [True, False])
 def test_an_operators_change_during_an_update_is_left_alone(make, theirs_works: bool) -> None:
     # given an operator who deploys an image of their own while a bad update is being waited on
@@ -428,6 +455,22 @@ def test_a_new_updater_that_cannot_start_is_put_back_and_the_agent_still_counts(
     assert run.image_patches("ares-updater") == [_NEW_UPDATER, _OLD_UPDATER]
 
 
+def test_a_new_updater_is_not_believed_on_the_first_look(make) -> None:
+    # given an updater image that Cloud Run calls ready, and then failed a moment later
+    run = make()
+    ready_at = run.now + run.rollout_seconds
+
+    def fails_after_all() -> None:
+        pool = run.pool("ares-updater")
+        if run.now > ready_at and run.image("ares-updater") == _NEW_UPDATER:
+            pool["terminalCondition"]["state"] = "CONDITION_FAILED"
+
+    run.on_sleep = fails_after_all
+
+    CloudRunBackend().apply(run.settings(), UpdatePlan(updater=_NEW_UPDATER))
+    assert run.image("ares-updater") == _OLD_UPDATER
+
+
 def test_it_knows_itself_only_in_the_pool_its_settings_name(
     make, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -457,16 +500,33 @@ def test_no_right_to_its_own_pool_does_not_cost_the_agent_its_updates(
     assert run.image_patches("ares-updater") == []
 
 
+def test_an_outage_is_not_mistaken_for_a_choice_to_leave_the_updater_alone(make) -> None:
+    run = make()
+    run.refuse[("GET", "ares-updater")] = 503
+
+    with pytest.raises(httpx.HTTPStatusError):
+        CloudRunBackend().inspect_self(run.settings())
+
+
 # --- an updater stopped halfway -----------------------------------------------------------------
 
 
-def _interrupted(*, deadline: float) -> dict[str, str]:
-    return {
-        "team": "secops",
-        ROLLBACK_IMAGES_KEY: json.dumps([{"name": "ares-agent", "image": _OLD}]),
-        ROLLBACK_DEADLINE_KEY: str(int(deadline)),
-        ROLLBACK_RELEASE_KEY: "3.19.0",
-    }
+class _Stopped(BaseException):
+    """Cloud Run taking the updater's instance away. Not an Exception, so nothing can catch it."""
+
+
+def _stop_halfway(run: _FakeCloudRun, *, after: float = 60) -> None:
+    """Start moving the agent to _NEW, and stop that updater ``after`` seconds in."""
+    stops_at = run.now + after
+
+    def stop() -> None:
+        if run.now >= stops_at:
+            raise _Stopped
+
+    run.on_sleep = stop
+    with pytest.raises(_Stopped):
+        CloudRunBackend().apply(run.settings(), UpdatePlan(agent=_NEW, release="3.19.0"))
+    run.on_sleep = lambda: None
 
 
 def test_the_way_back_is_recorded_in_the_request_that_moves_the_image(make) -> None:
@@ -483,46 +543,96 @@ def test_the_way_back_is_recorded_in_the_request_that_moves_the_image(make) -> N
 
 
 def test_a_new_updater_finishes_a_move_that_worked(make) -> None:
-    run = make(agent=_pool("ares-agent", _NEW))
-    run.pool("ares-agent")["annotations"] = _interrupted(deadline=run.now - 1)
+    run = make()
+    _stop_halfway(run, after=30)
 
     CloudRunBackend().reconcile(run.settings())
 
+    assert run.image_patches("ares-agent") == [_NEW]
     assert run.pool("ares-agent")["annotations"] == {"team": "secops", AGENT_RELEASE_KEY: "3.19.0"}
-    assert run.image_patches("ares-agent") == []
 
 
-def test_a_new_updater_undoes_a_move_that_did_not(make) -> None:
-    run = make(agent=_pool("ares-agent", _NEW), never_contacts=(_NEW,))
-    run.pool("ares-agent")["annotations"] = _interrupted(deadline=run.now - 1)
+# at 360s the old agent is still heartbeating most of the way through the wait, and its last one is
+# recent enough to be mistaken for the new agent's
+@pytest.mark.parametrize("rollout_seconds", [40, 360])
+def test_a_new_updater_undoes_a_move_that_did_not(make, rollout_seconds: float) -> None:
+    run = make(never_contacts=(_NEW,), rollout_seconds=rollout_seconds)
+    _stop_halfway(run)
 
     CloudRunBackend().reconcile(run.settings())
 
-    assert run.image_patches("ares-agent") == [_OLD]
+    assert run.image_patches("ares-agent") == [_NEW, _OLD]
     assert run.pool("ares-agent")["annotations"] == {"team": "secops"}
 
 
-def test_a_move_still_inside_its_time_is_left_to_finish(make) -> None:
-    run = make(agent=_pool("ares-agent", _NEW), never_contacts=(_NEW,))
-    run.pool("ares-agent")["annotations"] = _interrupted(deadline=run.now + 60)
+def test_the_updater_does_not_follow_an_agent_still_on_trial(
+    make, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # given a broken release, and an updater stopped while it waited on it
+    run = make(never_contacts=(_NEW,))
+    _stop_halfway(run)
+
+    # when the next updater cannot finish that move, but otherwise carries on
+    monkeypatch.setattr(CloudRunBackend, "reconcile", lambda *_: None)
+    monkeypatch.setattr(main, "settings", run.settings())
+    run.target_file.write_text(json.dumps({"version": "3.19.0"}))
+    main._tick(CloudRunBackend())
+
+    # then it does not take the agent for updated, and move itself to the same release
+    assert CloudRunBackend().running_image(run.settings()) is None
+    assert run.image_patches("ares-updater") == []
+
+
+@pytest.mark.parametrize("theirs_works", [True, False])
+def test_an_operators_change_after_an_interrupted_update_is_left_alone(
+    make, theirs_works: bool
+) -> None:
+    # given an operator who, finding an update stopped halfway, deploys an image of their own.
+    # gcloud keeps the pool's annotations, so what the update recorded is still there
+    theirs = f"{_AGENT}@sha256:operator"
+    run = make(never_contacts=(_NEW,) if theirs_works else (_NEW, theirs))
+    _stop_halfway(run)
+    pool = run.pool("ares-agent")
+    pool["template"]["containers"][0]["image"] = theirs
+    run.serving[pool["name"]] = theirs
 
     CloudRunBackend().reconcile(run.settings())
 
-    assert run.patches == []
+    # then it is neither replaced nor recorded as the release the update was going to
+    assert run.image("ares-agent") == theirs
+    assert run.pool("ares-agent")["annotations"] == {"team": "secops"}
 
 
 @pytest.mark.parametrize("raw", ["not json", "[]", '{"name": "ares-agent"}'])
 def test_an_unreadable_way_back_is_cleared_and_restores_nothing(make, raw: str) -> None:
-    run = make(agent=_pool("ares-agent", _NEW), never_contacts=(_NEW,))
-    run.pool("ares-agent")["annotations"] = {
-        **_interrupted(deadline=run.now - 1),
-        ROLLBACK_IMAGES_KEY: raw,
-    }
+    run = make(never_contacts=(_NEW,))
+    _stop_halfway(run)
+    run.pool("ares-agent")["annotations"][ROLLBACK_IMAGES_KEY] = raw
 
     CloudRunBackend().reconcile(run.settings())
 
-    assert run.image_patches("ares-agent") == []
+    assert run.image_patches("ares-agent") == [_NEW]
     assert run.pool("ares-agent")["annotations"] == {"team": "secops"}
+
+
+def test_a_put_back_that_fails_is_finished_later(make, caplog: pytest.LogCaptureFixture) -> None:
+    # given a broken release, and Cloud Run refusing writes by the time that is known
+    run = make(never_contacts=(_NEW,))
+
+    def refuse_writes() -> None:
+        run.refuse[("PATCH", "ares-agent")] = 503
+
+    run.on_sleep = refuse_writes
+    assert CloudRunBackend().apply(run.settings(), UpdatePlan(agent=_NEW)) is False
+    assert run.image("ares-agent") == _NEW
+    assert f"gcloud run worker-pools update ares-agent --image {_OLD}" in caplog.text
+
+    # when it takes them again
+    run.on_sleep = run.refuse.clear
+    CloudRunBackend().reconcile(run.settings())
+
+    # then the old image goes back without anybody's help
+    assert run.image("ares-agent") == _OLD
 
 
 # --- the marker, and the whole loop -------------------------------------------------------------
@@ -632,20 +742,60 @@ def _readme_section() -> str:
     return readme[start : readme.index("\n### ", start + 10)]
 
 
-def _deploys(text: str) -> list[set[str]]:
-    """The flags of each `gcloud run worker-pools deploy` in ``text``, in order."""
+#: what the live check has to name for itself
+_NAMED_BY_THE_CHECK = {"--image", "--network", "--subnet", "--set-secrets", "--set-env-vars"}
+
+
+def _deploys(text: str) -> list[dict[str, str]]:
+    """The flags of each `gcloud run worker-pools deploy` in ``text``, in order, with what they are
+    set to unless that is a name of the live check's own."""
     commands = re.findall(r"run worker-pools deploy ((?:[^\n]*\\\n)*[^\n]*)", text)
-    return [set(re.findall(r"--[a-z-]+", command)) for command in commands]
+    flags = [dict(re.findall(r'(--[a-z-]+) ("[^"]*"|\S+)', command)) for command in commands]
+    return [
+        {flag: "" if flag in _NAMED_BY_THE_CHECK else value for flag, value in found.items()}
+        for found in flags
+    ]
+
+
+def _roles(text: str) -> set[str]:
+    return set(re.findall(r"--role (roles/[A-Za-z.]+)", text))
 
 
 def test_the_live_check_deploys_what_the_readme_tells_people_to() -> None:
     # given the README's agent and updater, and the ones scripts/e2e_cloudrun.sh proves
     documented = _deploys(_readme_section())
-    proven = _deploys((_REPO / "scripts" / "e2e_cloudrun.sh").read_text())
+    check = (_REPO / "scripts" / "e2e_cloudrun.sh").read_text()
+    proven = _deploys(check)
 
     # then they are the same, but for the settings the check needs to point at its stand-in Ares
     assert len(documented) == 2
-    assert [flags - {"--set-env-vars"} for flags in proven] == documented
+    for deployed in proven:
+        deployed.pop("--set-env-vars")
+    assert proven == documented
+
+    # and so are the roles: a wider one in either place would go unproven, or unnoticed
+    assert _roles(_readme_section()) == _roles(check)
+
+
+def test_removing_an_install_from_a_new_shell_cannot_delete_anything_else() -> None:
+    # given that `gcloud storage rm --recursive gs://` deletes every bucket in the project, and that
+    # an install is removed long after the shell that made it, and its variables, are gone
+    section = _readme_section()
+    removal = section[section.index("To remove it all") :]
+
+    # then the block sets every name it uses, and even an empty one leaves part of the bucket's name
+    used = set(re.findall(r"\$\{?([A-Z_]+)", removal))
+    assert used <= set(re.findall(r"\b([A-Z_]+)=<", removal))
+    assert re.findall(r"storage rm --recursive (.+)", removal) == ['"gs://$PROJECT-ares-agent"']
+
+
+def test_the_agents_login_is_not_readable_by_everybody_who_can_view_the_project() -> None:
+    # given that Google lets project viewers read every new bucket, then the install takes that away
+    assert re.search(
+        r'remove-iam-policy-binding "gs://\$BUCKET" \\\n\s+--member "projectViewer:\$PROJECT" '
+        r"--role roles/storage\.legacyObjectReader",
+        _readme_section(),
+    )
 
 
 def test_the_install_pulls_what_it_verified_through_a_repository_of_its_own() -> None:

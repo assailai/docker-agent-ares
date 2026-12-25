@@ -16,11 +16,15 @@ counts only once that is newer than the rollout.
 Cloud Run does not go back to the previous image by itself, so this does. The previous image is also
 recorded on the pool in the request that replaces it, because an updater stopped halfway (Google
 moves instances for maintenance) would otherwise leave nobody to undo a bad move: whoever starts
-next settles it in :meth:`CloudRunBackend.reconcile`.
+next resumes the wait in :meth:`CloudRunBackend.reconcile`.
+
+One case has nobody to undo it: a new updater that starts and then keeps crashing. Cloud Run stops
+the old one as soon as the new one has started, so an operator has to put it back (README, Option E).
 """
 
 from __future__ import annotations
 
+import copy
 import json
 import logging
 import os
@@ -31,10 +35,10 @@ from functools import lru_cache
 from pathlib import Path
 
 import httpx
+from pydantic import BaseModel
 
 from updater.backend import (
     AGENT_RELEASE_KEY,
-    ROLLBACK_DEADLINE_KEY,
     ROLLBACK_IMAGES_KEY,
     ROLLBACK_RELEASE_KEY,
     Role,
@@ -55,20 +59,20 @@ _TIMEOUT = 60.0
 _ROLLOUT_INTERVAL = 5.0
 # consecutive clean polls before a pool with no other proof of life is believed
 _ROLLOUT_SETTLE_CHECKS = 3
-# Covers a cold image pull, the minute or more Google says a new instance can wait for its VPC
+# covers a cold image pull, the minute or more Google says a new instance can wait for its VPC
 # connection, the 30s between marker writes, and the marker's own delay through the bucket mount.
 # Under the 15 minutes after which the dashboard calls an update failed.
 _ROLLOUT_DEADLINE = 420.0
-# The outgoing instance keeps heartbeating until it is stopped (SIGTERM, then 10s), so a contact
-# this soon after the rollout could still be the old agent's.
+# the outgoing instance keeps heartbeating until it is stopped (SIGTERM, then 10s), so a contact
+# this soon after the rollout could still be the old agent's
 _HANDOVER_SECONDS = 30.0
-# how old the marker may be and still mean "working now": written every 30s, read through a mount
-# that may cache it for 60s
-_CONTACT_FRESH_SECONDS = 120.0
 # the marker is one epoch timestamp; the agent writes it, so the read is bounded
 _MAX_CONTACT_BYTES = 64
 
-_ROLLBACK_KEYS = (ROLLBACK_IMAGES_KEY, ROLLBACK_DEADLINE_KEY, ROLLBACK_RELEASE_KEY)
+# the image a move was going to, beside the one it came from: an operator can deploy their own
+# between the two, and that one is neither ours to undo nor ours to vouch for
+_ROLLBACK_TARGET_KEY = "ares.assailai.com/rollback-target"
+_ROLLBACK_KEYS = (ROLLBACK_IMAGES_KEY, _ROLLBACK_TARGET_KEY, ROLLBACK_RELEASE_KEY)
 
 
 class _Rollout(StrEnum):
@@ -94,21 +98,43 @@ def on_cloud_run() -> bool:
     return bool(os.environ.get(_POOL_ENV))
 
 
+class _Move(BaseModel):
+    """One pool going from one image to another."""
+
+    name: str
+    image: str
+    previous: str
+    release: str | None = None
+    is_agent: bool
+
+
 class CloudRunBackend:
+    def __init__(self) -> None:
+        self._said_failed = False
+
     def available(self) -> bool:
         return on_cloud_run()
 
     def running_image(self, settings: UpdaterSettings) -> str | None:
-        """The agent's image, once Cloud Run says that image is the one serving.
+        """The agent's image, once Cloud Run serves it and no move to it is still to be proven.
 
         After a failed rollout the pool still names the image that failed while the previous
         revision goes on running, so the template alone would report a move that never happened.
+        And an image still on trial must not count as arrived, or this updater would follow it.
         """
         with _client() as run:
             pool = _get_pool(run, settings.container_name)
-        if pool is None or _rollout(pool) is not _Rollout.UP:
+        if pool is None or ROLLBACK_IMAGES_KEY in _annotations(pool):
             return None
-        return _image_in(pool, container=settings.container_name)
+        state = _rollout(pool)
+        failed = state is _Rollout.FAILED
+        if failed and not self._said_failed:
+            logger.warning(
+                "the last deploy of worker pool %s failed; not updating it until one succeeds",
+                settings.container_name,
+            )
+        self._said_failed = failed
+        return _image_in(pool, container=settings.container_name) if state is _Rollout.UP else None
 
     def agent_release(self, settings: UpdaterSettings) -> str | None:
         """The release this updater stamped on the agent's pool. The agent's service account has no
@@ -118,48 +144,50 @@ class CloudRunBackend:
         return None if pool is None else _annotations(pool).get(AGENT_RELEASE_KEY)
 
     def reconcile(self, settings: UpdaterSettings) -> None:
-        """Settle a move an updater started and was stopped before finishing."""
+        """Finish a move an updater started and was stopped before settling.
+
+        The wait is taken up again rather than judged from what is there now: the heartbeats of the
+        agent being replaced can be recent enough to pass for the new one's. So this blocks for up
+        to ``_ROLLOUT_DEADLINE``, as :meth:`apply` does.
+        """
+        name = settings.container_name
         with _client() as run:
-            pool = _get_pool(run, settings.container_name)
+            pool = _get_pool(run, name)
             if pool is None:
                 return
             annotations = _annotations(pool)
             raw = annotations.get(ROLLBACK_IMAGES_KEY)
-            if not raw:
-                return
-            try:
-                deadline = float(annotations.get(ROLLBACK_DEADLINE_KEY, "0"))
-            except ValueError:
-                deadline = 0.0
-            if time.time() < deadline:
-                return  # still inside the time the move was given
-            contact = _last_contact(settings)
-            working = contact is not None and time.time() - contact < _CONTACT_FRESH_SECONDS
-            if _rollout(pool) is _Rollout.UP and working:
-                logger.info("the recorded rollout is up; stamping its release and clearing the point")
-                _annotate(run, pool, _settled(annotations, annotations.get(ROLLBACK_RELEASE_KEY)))
+            if raw is None:
                 return
             previous = read_restore_point(raw)
-            if not previous:
-                _annotate(run, pool, _settled(annotations, None))
+            target = annotations.get(_ROLLBACK_TARGET_KEY)
+            if not previous or target is None:
+                logger.warning("worker pool %s records no usable way back; leaving it as it is", name)
+                _annotate(run, pool, _settled(annotations, release=None))
                 return
-            image = previous[0]["image"]
-            logger.error("the rollout recorded at the last update never came up; restoring %s", image)
-            _set_image(run, pool, settings.container_name, image, _settled(annotations, None))
+            logger.info("taking up the unfinished move of worker pool %s to %s", name, target)
+            move = _Move(
+                name=name,
+                image=target,
+                previous=previous[0]["image"],
+                release=annotations.get(ROLLBACK_RELEASE_KEY),
+                is_agent=True,
+            )
+            _see_through(run, settings, move)
 
     def inspect_self(self, settings: UpdaterSettings) -> SelfInspection:
         name = settings.self_container_name
         if os.environ.get(_POOL_ENV) != name:
             return SelfInspection(role=Role.UNMANAGED)
-        with _client() as run:
-            try:
+        try:
+            with _client() as run:
                 pool = _get_pool(run, name)
-            except httpx.HTTPStatusError as exc:
-                # An install that grants this updater the agent's pool and not its own is a choice
-                # (change control), and must not cost the agent its updates.
-                if exc.response.status_code != httpx.codes.FORBIDDEN:
-                    raise
-                pool = None
+        except httpx.HTTPStatusError as exc:
+            # an install that grants this updater the agent's pool and not its own is a choice
+            # (change control), and must not cost the agent its updates
+            if exc.response.status_code != httpx.codes.FORBIDDEN:
+                raise
+            pool = None
         image = None if pool is None else _image_in(pool, container=name)
         if image is None:
             return SelfInspection(role=Role.UNMANAGED)
@@ -177,12 +205,22 @@ class CloudRunBackend:
         """
         with _client() as run:
             if plan.agent and not _move(
-                run, settings, settings.container_name, plan.agent, release=plan.release, is_agent=True
+                run,
+                settings,
+                name=settings.container_name,
+                image=plan.agent,
+                release=plan.release,
+                is_agent=True,
             ):
                 return False
             if plan.updater:
                 _move(
-                    run, settings, settings.self_container_name, plan.updater, release=None, is_agent=False
+                    run,
+                    settings,
+                    name=settings.self_container_name,
+                    image=plan.updater,
+                    release=None,
+                    is_agent=False,
                 )
         return True
 
@@ -190,9 +228,9 @@ class CloudRunBackend:
 def _move(
     run: httpx.Client,
     settings: UpdaterSettings,
+    *,
     name: str,
     image: str,
-    *,
     release: str | None,
     is_agent: bool,
 ) -> bool:
@@ -202,64 +240,71 @@ def _move(
     if pool is None or previous is None:
         logger.error("worker pool %s is gone, or has no container of that name; not updating it", name)
         return False
+    move = _Move(name=name, image=image, previous=previous, release=release, is_agent=is_agent)
     annotations = _annotations(pool)
     if is_agent:
         # in the same request as the image, so there is no moment with a new image and no way back
-        annotations[ROLLBACK_IMAGES_KEY] = json.dumps(
-            [{"name": name, "image": previous}], separators=(",", ":")
-        )
-        annotations[ROLLBACK_DEADLINE_KEY] = f"{time.time() + _ROLLOUT_DEADLINE:.0f}"
-        if release:
-            annotations[ROLLBACK_RELEASE_KEY] = release
-    _set_image(run, pool, name, image, annotations)
+        annotations |= _restore_point(move)
+    _set_image(run, pool, container=name, image=image, annotations=annotations)
     logger.info("moving worker pool %s to %s; waiting for it to come up", name, image)
+    return _see_through(run, settings, move)
 
-    if _await_rollout(run, settings, name, image, is_agent=is_agent):
-        logger.info("worker pool %s is up on %s", name, image)
-        if is_agent:
-            pool = _get_pool(run, name)
-            if pool is not None:
-                _annotate(run, pool, _settled(_annotations(pool), release))
-        return True
 
-    # read again rather than reusing what was read before the move: an operator may have changed
+def _see_through(run: httpx.Client, settings: UpdaterSettings, move: _Move) -> bool:
+    """Wait for a move already asked for, then record that it worked or put the old image back."""
+    came_up = _await_rollout(run, settings, move)
+    # read again rather than reusing what was read before the wait: an operator may have changed
     # the pool meanwhile, and their image is not ours to replace
-    pool = _get_pool(run, name)
+    pool = _get_pool(run, move.name)
     if pool is None:
-        logger.warning("worker pool %s was removed during the update", name)
+        logger.warning("worker pool %s was removed during the update", move.name)
         return False
-    if _image_in(pool, container=name) != image:
-        logger.warning("worker pool %s was changed during the update; leaving it as it is", name)
-        if is_agent:  # or the next reconcile would put our previous image over theirs
-            _annotate(run, pool, _settled(_annotations(pool), None))
+    if _image_in(pool, container=move.name) != move.image:
+        logger.warning("worker pool %s was changed during the update; leaving it as it is", move.name)
+        if move.is_agent:
+            _annotate(run, pool, _settled(_annotations(pool), release=None))
         return False
-    logger.error("worker pool %s did not come up on %s; putting %s back", name, image, previous)
+    if came_up:
+        logger.info("worker pool %s is up on %s", move.name, move.image)
+        if move.is_agent:
+            _annotate(run, pool, _settled(_annotations(pool), release=move.release))
+        return True
+    _put_back(run, pool, move)
+    return False
+
+
+def _put_back(run: httpx.Client, pool: dict, move: _Move) -> None:
+    logger.error(
+        "worker pool %s did not come up on %s; putting %s back", move.name, move.image, move.previous
+    )
+    annotations = _settled(_annotations(pool), release=None)
     try:
-        _set_image(run, pool, name, previous, _settled(_annotations(pool), None))
+        _set_image(run, pool, container=move.name, image=move.previous, annotations=annotations)
     except httpx.HTTPError as exc:
         logger.error(
             "could not put worker pool %s back (%s). Restore it by hand: "
             "gcloud run worker-pools update %s --image %s",
-            name,
+            move.name,
             exc,
-            name,
-            previous,
+            move.name,
+            move.previous,
         )
-    return False
 
 
-def _await_rollout(
-    run: httpx.Client, settings: UpdaterSettings, name: str, image: str, *, is_agent: bool
-) -> bool:
-    """Whether the pool came up on ``image`` inside the deadline, and, for the agent, whether the
-    new instance then reached Ares."""
+def _await_rollout(run: httpx.Client, settings: UpdaterSettings, move: _Move) -> bool:
+    """Whether the pool came up on the new image inside the deadline, and, for the agent, whether
+    the new instance then reached Ares."""
     deadline = time.monotonic() + _ROLLOUT_DEADLINE
     up_since: float | None = None
     checks = 0
     while time.monotonic() < deadline:
         time.sleep(_ROLLOUT_INTERVAL)
-        pool = _get_pool(run, name)
-        if pool is None or _image_in(pool, container=name) != image:
+        try:
+            pool = _get_pool(run, move.name)
+        except httpx.HTTPError as exc:
+            logger.warning("could not read worker pool %s (%s); still waiting for it", move.name, exc)
+            continue
+        if pool is None or _image_in(pool, container=move.name) != move.image:
             return False  # removed, or moved on by somebody else: not this rollout any more
         state = _rollout(pool)
         if state is _Rollout.FAILED:
@@ -268,13 +313,10 @@ def _await_rollout(
             up_since, checks = None, 0
             continue
         checks += 1
-        if up_since is None:
-            up_since = time.time()
-        if is_agent:
-            contact = _last_contact(settings)
-            if contact is not None and contact > up_since + _HANDOVER_SECONDS:
-                return True
-        elif checks >= _ROLLOUT_SETTLE_CHECKS:
+        up_since = up_since or time.time()
+        if move.is_agent and _reached_ares(settings, since=up_since + _HANDOVER_SECONDS):
+            return True
+        if not move.is_agent and checks >= _ROLLOUT_SETTLE_CHECKS:
             return True
     return False
 
@@ -292,6 +334,11 @@ def _rollout(pool: dict) -> _Rollout:
     if pool.get("observedGeneration") != pool.get("generation"):
         return _Rollout.PENDING
     return _Rollout.UP if state == "CONDITION_SUCCEEDED" else _Rollout.PENDING
+
+
+def _reached_ares(settings: UpdaterSettings, *, since: float) -> bool:
+    contact = _last_contact(settings)
+    return contact is not None and contact > since
 
 
 def _last_contact(settings: UpdaterSettings) -> float | None:
@@ -317,7 +364,20 @@ def _annotations(pool: dict) -> dict[str, str]:
     return dict(pool.get("annotations") or {})
 
 
-def _settled(annotations: dict[str, str], release: str | None) -> dict[str, str]:
+def _restore_point(move: _Move) -> dict[str, str]:
+    """What :meth:`CloudRunBackend.reconcile` needs to finish or undo this move."""
+    point = {
+        ROLLBACK_IMAGES_KEY: json.dumps(
+            [{"name": move.name, "image": move.previous}], separators=(",", ":")
+        ),
+        _ROLLBACK_TARGET_KEY: move.image,
+    }
+    if move.release:
+        point[ROLLBACK_RELEASE_KEY] = move.release
+    return point
+
+
+def _settled(annotations: dict[str, str], *, release: str | None) -> dict[str, str]:
     """``annotations`` without the restore point, stamped with ``release`` when a move proved it.
 
     The only place AGENT_RELEASE_KEY is written, so the downgrade floor never sits on a release
@@ -344,10 +404,10 @@ def _image_in(pool: dict, *, container: str) -> str | None:
 
 
 def _set_image(
-    run: httpx.Client, pool: dict, container: str, image: str, annotations: dict[str, str]
+    run: httpx.Client, pool: dict, *, container: str, image: str, annotations: dict[str, str]
 ) -> None:
     """Replace one container's image and nothing else the pool was deployed with."""
-    template = json.loads(json.dumps(pool["template"]))
+    template = copy.deepcopy(pool["template"])
     # a revision name is used once, so one the operator chose would make every later move fail
     template.pop("revision", None)
     found = _container_in({"template": template}, container=container)
