@@ -236,8 +236,9 @@ services do not fit: they run and stop, or wait for requests, while the agent ha
 heartbeat and hold its tunnel.
 
 You need a VPC subnet of /26 or larger in the region, with a route to what the agent should reach.
-Run this in [Cloud Shell](https://shell.cloud.google.com), which has everything it uses. Fill in
-the first two lines; the rest works as it is.
+If you use Terraform, go to [With Terraform](#with-terraform). Otherwise run this in
+[Cloud Shell](https://shell.cloud.google.com), which has everything it uses. Fill in the first two
+lines; the rest works as it is.
 
 ```bash
 export PROJECT=<project-id> REGION=<region> NETWORK=<vpc-name> SUBNET=<subnet-name>
@@ -361,6 +362,48 @@ gcloud iam service-accounts delete "ares-updater@$PROJECT.iam.gserviceaccount.co
 gcloud iam service-accounts delete "ares-agent@$PROJECT.iam.gserviceaccount.com"
 )
 ```
+
+#### With Terraform
+
+`deploy/cloudrun` is a module that creates all of the above, for Terraform 1.4 or later (or OpenTofu)
+with version 7.4 or later of the `google` provider. First check the images, wherever you have Docker or
+Podman. This prints the two digests to use:
+
+```bash
+curl -fsSLO https://raw.githubusercontent.com/assailai/docker-agent-ares/v3.19.0/scripts/verify-images.sh
+ARES_VERSION=3.19.0 bash verify-images.sh && cat .env
+```
+
+Then add this to your configuration and apply it:
+
+```hcl
+variable "ares_token" {
+  type      = string
+  sensitive = true
+}
+
+module "ares_agent" {
+  source = "github.com/assailai/docker-agent-ares//deploy/cloudrun?ref=v3.19.0"
+
+  project       = "<project-id>"
+  region        = "<region>"
+  network       = "<vpc-name>"
+  subnet        = "<subnet-name>"
+  token         = var.ares_token # your registration token: TF_VAR_ares_token=...
+  agent_image   = "<ARES_AGENT_DIGEST>"
+  updater_image = "<ARES_UPDATER_DIGEST>" # leave out to change images only through Terraform
+}
+```
+
+- **Updates.** With `updater_image` set, the agent and the updater keep themselves on the current
+  release, and Terraform leaves the images they moved to alone. Without it, update by changing
+  `agent_image`. Changing either one replaces that worker pool; the agent keeps its identity.
+- **Settings** from [Configuration](#configuration) go in `settings`, such as
+  `settings = { ARES_NETWORKS = "10.20.0.0/16,10.30.0.0/16" }`.
+- **Keep the token** where it is after the install. It works once, so it is spent, but another one there
+  enrolls a new agent in place of this one.
+- **The notes above** on what the agent finds, firewalls, Shared VPC and cost apply here too.
+  `terraform destroy` removes everything it created.
 
 ### Reading the cluster's API (optional)
 
@@ -919,11 +962,10 @@ command in the lock's own header, or the build fails on a hash it was not given.
 
 `agent/__version__.py` is the trigger. Bump it, move the pins that name the old version
 (`scripts/bootstrap.sh`, `scripts/verify-images.sh`, `docker-compose.yml`,
-`deploy/k8s/ares-agent.yaml`), and merge to `main`. `auto-tag.yml` then creates the `v<version>`
+`deploy/k8s/ares-agent.yaml`, and Option E of this README), and merge to `main`. `auto-tag.yml` then creates the `v<version>`
 tag and the GitHub release, and builds, pushes and cosign-signs both images
 (`assailai/ares-agent` and `assailai/ares-updater`) as `<version>`, `<major>.<minor>` and
-`<major>`. `tests/test_bootstrap.py` fails if any of those pins disagrees with
-`agent/__version__.py`, which is what catches a half-moved release before it ships.
+`<major>`. The tests fail if any of those pins disagrees with `agent/__version__.py`, which is what catches a half-moved release before it ships.
 
 Worth knowing:
 
