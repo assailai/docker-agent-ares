@@ -60,9 +60,9 @@ The Ares Agent implements multiple layers of security:
 
 ### Install Integrity
 - Update integrity below begins once an updater is running, so the first image has to establish
-  it. All four documented install paths verify before anything starts, and all four start the
-  verified digest: `scripts/bootstrap.sh` does it itself, and docker run, Compose and Kubernetes
-  go through `scripts/verify-images.sh`. The same holds for the documented upgrade, which
+  it. All five documented install paths verify before anything starts, and all five start the
+  verified digest: `scripts/bootstrap.sh` does it itself, and docker run, Compose, Kubernetes and
+  Cloud Run go through `scripts/verify-images.sh`. The same holds for the documented upgrade, which
   verifies the release it is moving to before it removes the agent it is replacing
 - Verification is a digest-pinned cosign from Sigstore, never the `ares-updater` image: one of the
   two artifacts being checked must not be the thing that vouches for itself
@@ -127,6 +127,13 @@ The Ares Agent implements multiple layers of security:
   reads the Deployment's *status*, not its spec, so it keeps reporting the update as unfinished
   instead of silently believing it succeeded. On Docker and Podman the updater is a separate
   container, and it does restore the previous image itself
+- On Google Cloud Run the agent and the updater are separate worker pools with separate service
+  accounts, because every container of an instance shares one. The agent's can read its own token
+  and use its own bucket, and has no Cloud Run permission, so it cannot replace its image. The
+  updater's can update those two pools, act as those two service accounts and read the bucket, and
+  has no route into the VPC. What the agent does write is the wanted version and the time it last
+  reached Ares, so a compromised agent can ask for an update or call one good, but only among
+  images that pass the checks above
 - Known limitation, downgrade floor: the floor is the updater's own release, so with
   `ARES_UPDATE_SELF_UPDATE=false` it stays at the release the updater was installed as while the
   agent moves past it. The updater says so in its startup log

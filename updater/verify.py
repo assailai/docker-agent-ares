@@ -12,6 +12,7 @@ import logging
 import re
 import subprocess
 
+from updater.cloudrun import on_cloud_run
 from updater.config import UpdaterSettings, repo_of
 
 logger = logging.getLogger("ares.updater.verify")
@@ -67,6 +68,10 @@ def verify(
         return image_ref
 
     cmd = ["cosign", "verify", image_ref, "--output", "json"]
+    if on_cloud_run():
+        # Cloud Run pulls through a private Artifact Registry repository, where the signature is
+        # too. This is cosign's name for "log in as the platform identity this runs as".
+        cmd.append("--k8s-keychain")
     if settings.cosign_key:
         cmd += ["--key", settings.cosign_key]
     elif settings.cosign_identity and settings.cosign_issuer:
