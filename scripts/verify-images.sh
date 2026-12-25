@@ -39,8 +39,8 @@
 set -euo pipefail
 
 # Defaults to the current pinned release; override with ARES_VERSION=X.Y.Z or ARES_IMAGE=<full ref>.
-IMAGE="${ARES_IMAGE:-docker.io/assailai/ares-agent:${ARES_VERSION:-3.18.0}}"
-UPDATER_IMAGE="${ARES_UPDATER_IMAGE:-docker.io/assailai/ares-updater:${ARES_VERSION:-3.18.0}}"
+IMAGE="${ARES_IMAGE:-docker.io/assailai/ares-agent:${ARES_VERSION:-3.19.0}}"
+UPDATER_IMAGE="${ARES_UPDATER_IMAGE:-docker.io/assailai/ares-updater:${ARES_VERSION:-3.19.0}}"
 # cosign, to check both images before either one runs. By DIGEST, and from Sigstore rather than
 # from our own updater image: a substituted ares-updater must not be the thing that vouches for
 # itself. This is Sigstore's own v3.1.4 image, not the build in Dockerfile.updater; the same digest

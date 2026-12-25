@@ -1,13 +1,17 @@
-"""The platform backend contract the updater applies through (Docker or Kubernetes)."""
+"""The platform backend contract the updater applies through (Docker, Kubernetes or Cloud Run)."""
 
 from __future__ import annotations
 
+import json
+import logging
 from enum import StrEnum
 from typing import Protocol
 
 from pydantic import BaseModel
 
 from updater.config import UpdaterSettings
+
+logger = logging.getLogger("ares.updater.backend")
 
 
 class Role(StrEnum):
@@ -48,7 +52,8 @@ ROLLBACK_RELEASE_KEY = "ares.assailai.com/rollback-release"
 
 class Backend(Protocol):
     def available(self) -> bool:
-        """True if this backend can run here (the Docker socket / an in-cluster service account)."""
+        """True if this backend can run here (the Docker socket / an in-cluster service account /
+        a Cloud Run worker pool)."""
         ...
 
     def running_image(self, settings: UpdaterSettings) -> str | None:
@@ -58,8 +63,9 @@ class Backend(Protocol):
     def agent_release(self, settings: UpdaterSettings) -> str | None:
         """The release the agent is on, as recorded by whoever last moved it, or None.
 
-        A container label (Docker) or a Deployment annotation (Kubernetes), so the downgrade floor
-        can track the agent rather than this updater's own baked release.
+        A container label (Docker), or an annotation on the Deployment (Kubernetes) or the worker
+        pool (Cloud Run), so the downgrade floor can track the agent rather than this updater's own
+        baked release.
         """
         ...
 
@@ -68,7 +74,8 @@ class Backend(Protocol):
 
         The Kubernetes updater is a sidecar in the Deployment it patches, under Recreate, so its
         own PATCH destroys it before it can wait on the rollout. A no-op on Docker, where the
-        process survives its own change.
+        process survives its own change. On Cloud Run it settles a move whose updater was stopped
+        partway.
         """
         ...
 
@@ -89,3 +96,24 @@ class Backend(Protocol):
         this process; returning at all means the updater was not replaced.
         """
         ...
+
+
+def read_restore_point(raw: str) -> list[dict] | None:
+    """The previous container images recorded at the last update, or None when the annotation is not
+    a readable list of ``{name, image}`` (logged as the reason to clear it).
+
+    Only ``name`` and ``image`` are carried out of each entry, never the whole dict, so nothing in
+    the annotation beyond those two can ride back into the pod template on a restore.
+    """
+    try:
+        parsed = json.loads(raw)
+    except ValueError:
+        logger.error("restore point %r is not readable; clearing it", raw[:200])
+        return None
+    if not isinstance(parsed, list) or not all(
+        isinstance(c, dict) and isinstance(c.get("name"), str) and isinstance(c.get("image"), str)
+        for c in parsed
+    ):
+        logger.error("restore point %r is not a container list; clearing it", raw[:200])
+        return None
+    return [{"name": c["name"], "image": c["image"]} for c in parsed]
