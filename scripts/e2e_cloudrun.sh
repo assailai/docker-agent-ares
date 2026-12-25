@@ -199,7 +199,13 @@ push_images() {
   printf 'FROM alpine:3.19\nENTRYPOINT ["sleep", "infinity"]\n' |
     docker buildx build --platform linux/amd64 --push -t "$REGISTRY/ares-agent:9.9.2" -f - "$T/bad"
   docker buildx build --platform linux/amd64 --push -f "$REPO_DIR/Dockerfile.updater" \
-    -t "$REGISTRY/ares-updater:$FROM" -t "$REGISTRY/ares-updater:$TO" "$REPO_DIR"
+    -t "$REGISTRY/ares-updater:checkout" "$REPO_DIR"
+  # each copy says it is the release it is tagged as: an updater moves nothing to one older than its
+  # own, and this checkout's may be newer than $TO
+  for release in "$FROM" "$TO"; do
+    printf 'FROM %s\nRUN echo %s > /app/updater/RELEASE\n' "$REGISTRY/ares-updater:checkout" "$release" |
+      docker buildx build --platform linux/amd64 --push -t "$REGISTRY/ares-updater:$release" -f - "$T/bad"
+  done
 }
 
 # -----------------------------------------------------------------------------
