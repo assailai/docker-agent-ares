@@ -315,9 +315,18 @@ done
   update ares-agent --region "$REGION" --image "$HUB/${ARES_AGENT_DIGEST#docker.io/}"`.
 - **`toomanyrequests`** on a deploy is Docker Hub limiting anonymous downloads. Try again later, or
   give the `ares-docker-hub` repository a Docker Hub login.
+- **What it finds:** the /16 its own subnet is in, and any other private network that answers its
+  probe, which takes up to ten minutes. If a network you want tested is not found, name it: add
+  `--set-env-vars '^;^ARES_NETWORKS=10.20.0.0/16,10.30.0.0/16'` to the agent's deploy. It then scans
+  those and nothing else.
 - **Firewall:** the agent's traffic comes from the subnet's range, so allow that range to the hosts
   you want tested. Only private ranges go through the VPC. Ares itself is reached over HTTPS
   directly; with `--vpc-egress all-traffic` the VPC needs Cloud NAT.
+- **Shared VPC:** set `NETWORK` and `SUBNET` to their full names,
+  `projects/HOST_PROJECT/global/networks/NAME` and
+  `projects/HOST_PROJECT/regions/REGION/subnetworks/NAME`. The host project's administrator must
+  first grant `roles/compute.networkUser` to your project's Cloud Run service agent,
+  `service-PROJECT_NUMBER@serverless-robot-prod.iam.gserviceaccount.com`.
 - **Cost:** each pool is billed for one vCPU and 512 MB all the time, about $31 a month at the
   us-central1 list price.
 - **A `gcloud` of your own** may stop at `No module named 'grpc'`. Homebrew's does; Cloud Shell's
@@ -414,7 +423,8 @@ The default scope, `reachable`, answers the second question from three sources:
    route for, plus the /24 of every address it has exchanged a frame with. Free, and it is exactly
    the corporate case: a static route pointing 10.20.0.0/16 at the router. Its blind spot is the
    ordinary bridge-networked container, which has its own network namespace and so sees only its
-   own bridge and a default route.
+   own bridge and a default route. Not used on Google Cloud Run, whose table sends all of private
+   space to the VPC whatever the VPC holds.
 3. **An active probe of private space** (10/8, 172.16/12, 192.168/16 and RFC 6598 100.64/10),
    which is what covers that blind spot: it tests reachability rather than inferring it, so it
    works the same in a bridge-networked container, under host networking, and in Kubernetes. It
@@ -914,7 +924,8 @@ Worth knowing:
   promise is one set of bytes, which is the worse of the two.
 - **CI does not run anything on Google Cloud Run.** If `updater/cloudrun.py` changed, or how the
   agent starts, keeps its state or finds its networks, run `scripts/e2e_cloudrun.sh` against a
-  scratch project first. Nothing else in a release needs it.
+  scratch project first (`ONLY=agent` for the agent's half, which runs the agent you have checked
+  out). Nothing else in a release needs it.
 - **A release that changes `updater/` rolls out with the agent** on installs at 3.14.0 or later,
   since the updater updates itself. Installs older than that have to recreate it once: see
   [Auto-update](#auto-update-the-companion-updater).

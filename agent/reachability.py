@@ -41,6 +41,7 @@ from __future__ import annotations
 import asyncio
 import ipaddress
 import logging
+import os
 import random
 import subprocess
 import time
@@ -68,6 +69,10 @@ PROBE_PORTS: tuple[int, ...] = (443, 80, 22, 445, 3389)
 #: Stage 1: the addresses sampled in every candidate /24. The two ends are where routers and
 #: gateways live in practically every network anyone has ever built.
 SPARSE_OCTETS: tuple[int, ...] = (1, 254)
+
+#: The same on Google Cloud Run. Google keeps both ends of every subnet for itself and answers on
+#: neither, and gives the first machine .2. The ends stay, for what is routed in from elsewhere.
+CLOUD_RUN_SPARSE_OCTETS: tuple[int, ...] = (1, 2, 254)
 
 #: Stage 2: the addresses sampled in the /24s of a /16 that showed life. Spread across the range
 #: rather than clustered at the bottom, because a DHCP pool and a static server block rarely share
@@ -114,6 +119,11 @@ class Answer(StrEnum):
     ACCEPTED = "accepted"
     REFUSED = "refused"
     SILENT = "silent"
+
+
+def _on_cloud_run() -> bool:
+    """Cloud Run names the worker pool in every container it starts for one."""
+    return bool(os.environ.get("CLOUD_RUN_WORKER_POOL"))
 
 
 def _private_networks() -> list[ipaddress.IPv4Network]:
@@ -483,13 +493,21 @@ async def discover(
     behaviour is preserved exactly and the other two sources only ever ADD. That ordering is the
     point: an agent that used to advertise ``172.23.0.0/16`` still advertises it, and now also
     advertises the 10.x networks it can demonstrably reach.
+
+    On Cloud Run the routing table is left out. It hands all of private space to the VPC whatever
+    the VPC holds, so read as evidence it would have every address there is scanned, and dialled.
     """
     found = list(attached)
-    found += kernel_reachable()
+    on_cloud_run = _on_cloud_run()
+    if not on_cloud_run:
+        found += kernel_reachable()
     if probe:
         try:
             found += await probe_private_space(
-                concurrency=concurrency, budget_seconds=budget_seconds, timeout=timeout
+                concurrency=concurrency,
+                budget_seconds=budget_seconds,
+                timeout=timeout,
+                sparse_octets=CLOUD_RUN_SPARSE_OCTETS if on_cloud_run else SPARSE_OCTETS,
             )
         except Exception:  # noqa: BLE001 - discovery is best-effort; never block enrollment on it
             logger.warning(

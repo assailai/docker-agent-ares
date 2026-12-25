@@ -13,7 +13,8 @@
 # Usage:  PROJECT=<scratch project> bash scripts/e2e_cloudrun.sh
 #   REGION   where to run                               (default us-central1)
 #   FROM/TO  two published agent releases to move between (default 3.17.0 / 3.18.0)
-#   ONLY     "agent" stops before the updater's half
+#   ONLY     "agent" runs only the agent's half, with this checkout's agent and a target in
+#            another network, which it has to find by itself (about 20 minutes)
 #   KEEP=1   leave everything running, and print how to delete it
 #
 # Use a project with nothing else in it. This enables APIs there and creates everything
@@ -33,6 +34,8 @@ ARES_SA="$ARES@$PROJECT.iam.gserviceaccount.com"
 HUB="$REGION-docker.pkg.dev/$PROJECT/$N-hub"        # Docker Hub, as the README has people pull it
 REGISTRY="$REGION-docker.pkg.dev/$PROJECT/$N"       # what this run builds, none of it signed
 AGENT_RANGE=10.77.0.0/26 TARGET_RANGE=10.77.8.0/28 TARGET_IP=10.77.8.5
+# outside the /16 the agent assumes from its own address, on the first one Google hands out
+[ "$ONLY" != agent ] || { TARGET_RANGE=10.99.8.0/28 TARGET_IP=10.99.8.2; }
 KEY="$(openssl rand -hex 24)"
 T="$(mktemp -d)"
 PASS=0 FAIL=0
@@ -134,8 +137,9 @@ logs() {
 }
 
 deploy_agent() {
-  g run worker-pools deploy "$AGENT" --region "$REGION" \
-    --image "$HUB/${ARES_AGENT_DIGEST#docker.io/}" \
+  local image="$HUB/${ARES_AGENT_DIGEST#docker.io/}"
+  [ "$ONLY" != agent ] || image="$REGISTRY/ares-agent:checkout"
+  g run worker-pools deploy "$AGENT" --region "$REGION" --image "$image" \
     --instances 1 --cpu 1 --memory 512Mi --service-account "$AGENT_SA" \
     --network "$N" --subnet "$N" --vpc-egress private-ranges-only \
     --set-secrets "ARES_TOKEN=$N-token:latest" \
@@ -170,15 +174,25 @@ create_ares() {
     --timeout 3600 --no-invoker-iam-check
 }
 
-# This checkout's updater, a copy of the newer agent, and two bad releases beside it: one that
-# exits as soon as it starts, and one that starts and never says anything. A throwaway docker config, so the
-# registry login never reaches the operator's own.
-push_images() {
+# A throwaway docker config, so the registry login never reaches the operator's own.
+log_in_to_registry() {
   DOCKER_HOST="$(docker context inspect --format '{{.Endpoints.docker.Host}}')"; export DOCKER_HOST
-  mkdir -p "$T/docker" "$T/bad"
+  mkdir -p "$T/docker"
   [ ! -d "$HOME/.docker/cli-plugins" ] || ln -s "$HOME/.docker/cli-plugins" "$T/docker/cli-plugins"
   export DOCKER_CONFIG="$T/docker"
   g auth print-access-token | docker login -u oauth2accesstoken --password-stdin "https://${REGISTRY%%/*}"
+}
+
+push_agent() {
+  log_in_to_registry
+  docker buildx build --platform linux/amd64 --push -t "$REGISTRY/ares-agent:checkout" "$REPO_DIR"
+}
+
+# This checkout's updater, a copy of the newer agent, and two bad releases beside it: one that
+# exits as soon as it starts, and one that starts and never says anything.
+push_images() {
+  log_in_to_registry
+  mkdir -p "$T/bad"
   docker buildx imagetools create -t "$REGISTRY/ares-agent:$TO" "docker.io/assailai/ares-agent:$TO"
   printf 'FROM alpine:3.19\nENTRYPOINT ["false"]\n' |
     docker buildx build --platform linux/amd64 --push -t "$REGISTRY/ares-agent:9.9.1" -f - "$T/bad"
@@ -213,12 +227,12 @@ together \
 together \
   "g compute networks subnets create $N --network $N --region $REGION --range $AGENT_RANGE" \
   "g compute networks subnets create $N-target --network $N --region $REGION --range $TARGET_RANGE" \
-  "g compute firewall-rules create $N --network $N --allow tcp:8080 --source-ranges $AGENT_RANGE" \
+  "g compute firewall-rules create $N --network $N --allow tcp:22,tcp:8080 --source-ranges $AGENT_RANGE" \
   "g dns managed-zones create $N --dns-name $N.internal. --visibility private --networks $N --description e2e && g dns record-sets create target.$N.internal. --zone $N --type A --ttl 60 --rrdatas $TARGET_IP" \
   "g storage buckets add-iam-policy-binding gs://$BUCKET --member serviceAccount:$AGENT_SA --role roles/storage.objectUser && g storage buckets add-iam-policy-binding gs://$BUCKET --member serviceAccount:$UPDATER_SA --role roles/storage.objectViewer" \
   "g secrets add-iam-policy-binding $N-token --member serviceAccount:$AGENT_SA --role roles/secretmanager.secretAccessor" \
   "g secrets add-iam-policy-binding $ARES --member serviceAccount:$ARES_SA --role roles/secretmanager.secretAccessor"
-if [ "$ONLY" = agent ]; then together create_target create_ares
+if [ "$ONLY" = agent ]; then together create_target create_ares push_agent
 else together create_target create_ares push_images; fi
 URL="$(g run services describe "$ARES" --region "$REGION" --format 'value(status.url)')"
 ares >/dev/null
@@ -227,6 +241,12 @@ step "The agent installs and comes online"
 deploy_agent
 eventually 240 "online, registered once" 's["last_beat"] and s["registrations"] == 1' || { logs "$AGENT" 60; exit 1; }
 ares | python3 -c 'import json,sys; print("  networks it found by itself:", json.load(sys.stdin)["registered_networks"])'
+
+if [ "$ONLY" = agent ]; then
+  step "It finds the target's network, and does not take Cloud Run's routes for a map of the VPC"
+  eventually 720 "$TARGET_RANGE is known, and not all of private space" \
+    "'10.99.8.0/24' in s['last_beat']['networks'] and not any(n.endswith(('/8', '/10', '/12')) for n in s['last_beat']['networks'])" || logs "$AGENT"
+fi
 
 step "It reaches what is in the VPC"
 tell "{\"scan\": \"$TARGET_RANGE\", \"reach\": {\"host\": \"target.$N.internal\", \"port\": 8080}}"

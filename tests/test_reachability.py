@@ -8,6 +8,7 @@ connector rather than a socket, so the two-stage shape (thin sweep, then a dense
 from __future__ import annotations
 
 import asyncio
+import functools
 import ipaddress
 import logging
 from collections.abc import Callable
@@ -219,6 +220,53 @@ async def test_discover_survives_a_failing_probe(monkeypatch: pytest.MonkeyPatch
     monkeypatch.setattr(reachability, "probe_private_space", _explode)
     monkeypatch.setattr(reachability, "kernel_reachable", list)
     assert await reachability.discover(attached=["172.23.0.0/16"]) == ["172.23.0.0/16"]
+
+
+# what `ip -4 route show` says in a Cloud Run worker pool whose VPC is one /26 (read off a real one)
+CLOUD_RUN_ROUTES = """\
+default via 169.254.1.254 dev ipvlan-eth0 mtu 1280
+10.0.0.0/8 via 169.254.9.2 dev ipvlan-eth1 src 169.254.9.1 mtu 1460
+100.64.0.0/10 via 169.254.9.2 dev ipvlan-eth1 src 169.254.9.1 mtu 1460
+169.254.9.0/24 dev ipvlan-eth1 scope link src 169.254.9.1
+172.16.0.0/12 via 169.254.9.2 dev ipvlan-eth1 src 169.254.9.1 mtu 1460
+192.168.0.0/16 via 169.254.9.2 dev ipvlan-eth1 src 169.254.9.1 mtu 1460
+"""
+
+
+@pytest.mark.parametrize(
+    ("pool", "found"),
+    [
+        # Cloud Run's plumbing, not a map of the VPC: only the attached network is known
+        ("ares-agent", ["10.78.0.0/16"]),
+        # anywhere else a route is somebody's statement that the network is there, as ever
+        (None, ["10.0.0.0/8", "100.64.0.0/10", "172.16.0.0/12", "192.168.0.0/16"]),
+    ],
+)
+async def test_only_cloud_runs_own_routes_are_not_evidence_of_a_network(
+    monkeypatch: pytest.MonkeyPatch, pool: str | None, found: list[str]
+) -> None:
+    monkeypatch.delenv("CLOUD_RUN_WORKER_POOL", raising=False)
+    if pool:
+        monkeypatch.setenv("CLOUD_RUN_WORKER_POOL", pool)
+    monkeypatch.setattr(
+        reachability, "_run", lambda command: CLOUD_RUN_ROUTES if "route" in command else ""
+    )
+    assert await reachability.discover(attached=["10.78.0.0/16"], probe=False) == found
+
+
+@pytest.mark.parametrize(("pool", "found"), [("ares-agent", ["10.20.5.0/24"]), (None, [])])
+async def test_on_cloud_run_the_probe_looks_where_google_puts_the_first_machine(
+    monkeypatch: pytest.MonkeyPatch, _fake_network, pool: str | None, found: list[str]
+) -> None:
+    # a subnet of one machine, at the first address Google hands out
+    monkeypatch.delenv("CLOUD_RUN_WORKER_POOL", raising=False)
+    if pool:
+        monkeypatch.setenv("CLOUD_RUN_WORKER_POOL", pool)
+    one_network = functools.partial(reachability.probe_private_space, spaces=["10.20.0.0/16"])
+    monkeypatch.setattr(reachability, "probe_private_space", one_network)
+    monkeypatch.setattr(reachability, "kernel_reachable", list)
+    _fake_network({"10.20.5.2"})
+    assert await reachability.discover(attached=[]) == found
 
 
 async def test_the_probe_keeps_many_subnets_in_flight_at_once(monkeypatch) -> None:
