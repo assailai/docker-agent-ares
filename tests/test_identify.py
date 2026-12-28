@@ -175,6 +175,13 @@ def test_nbstat_query_is_a_wildcard_node_status() -> None:
     assert q[-4:] == struct.pack(">HH", 0x0021, 0x0001)  # NBSTAT, IN
 
 
+def test_nbstat_query_carries_no_fixed_transaction_id() -> None:
+    # the id used to be 0x4152 ("AR") on every query: a constant a customer's IDS could key on.
+    ids = {identify.build_nbstat_query()[:2] for _ in range(32)}
+    assert len(ids) > 1
+    assert identify.build_nbstat_query(0x1234)[:2] == struct.pack(">H", 0x1234)
+
+
 def _nbstat_reply(names: list[tuple[str, int, bool]]) -> bytes:
     """A synthetic NBSTAT reply carrying ``(name, suffix, is_group)`` entries."""
     body = bytearray(12 + 1 + 32 + 1 + 4)  # header + echoed question

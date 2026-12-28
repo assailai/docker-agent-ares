@@ -35,6 +35,7 @@ import binascii
 import contextlib
 import logging
 import re
+import secrets
 import socket
 import ssl
 import struct
@@ -323,12 +324,18 @@ def _parse_http(port: int, raw: bytes) -> ServiceEvidence | None:
     )
 
 
-def build_nbstat_query(transaction_id: int = 0x4152) -> bytes:
+def build_nbstat_query(transaction_id: int | None = None) -> bytes:
     """A NetBIOS node-status (NBSTAT) request for the wildcard name.
 
     The name is the single character ``*`` padded to 16 bytes and first-level encoded, which is
     NetBIOS's way of asking "whoever you are, list your names".
+
+    The transaction id is random unless one is given. It used to be a constant 0x4152, the bytes
+    "AR", which put the same two recognisable bytes on every query this agent sent to a customer
+    host; nothing reads the id back (the reply is matched by its socket), so any value works.
     """
+    if transaction_id is None:
+        transaction_id = secrets.randbelow(0x10000)
     header = struct.pack(">HHHHHH", transaction_id, 0x0000, 1, 0, 0, 0)
     padded = b"*" + b"\x00" * 15
     encoded = bytearray()
