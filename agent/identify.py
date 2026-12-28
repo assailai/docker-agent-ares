@@ -258,6 +258,10 @@ async def tls_certificate(ip: str, port: int, *, timeout: float) -> str | None:
     return base64.b64encode(der).decode("ascii")
 
 
+#: the client name the HTTP banner probe sends; generic on purpose (see `http_probe`)
+HTTP_PROBE_USER_AGENT = "Mozilla/5.0 (compatible)"
+
+
 async def http_probe(ip: str, port: int, *, timeout: float) -> ServiceEvidence | None:
     """One unauthenticated ``GET /`` against ``ip:port``, kept to what identifies the service.
 
@@ -272,8 +276,10 @@ async def http_probe(ip: str, port: int, *, timeout: float) -> ServiceEvidence |
         reader, writer = await asyncio.wait_for(
             asyncio.open_connection(ip, port, ssl=ctx), timeout=timeout
         )
+        # a neutral client name: nothing this agent sends to a customer's host may name the
+        # product, because the scanner must not fingerprint itself to what it assesses
         request = (
-            f"GET / HTTP/1.1\r\nHost: {ip}\r\nUser-Agent: Ares-Agent\r\n"
+            f"GET / HTTP/1.1\r\nHost: {ip}\r\nUser-Agent: {HTTP_PROBE_USER_AGENT}\r\n"
             "Accept: */*\r\nConnection: close\r\n\r\n"
         )
         writer.write(request.encode("ascii"))
