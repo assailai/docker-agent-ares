@@ -122,29 +122,50 @@ jobs:
       # Grype, because it classifies runtime binaries a package-only scan misses: the Go stdlib
       # and modules compiled into cosign, a Node or Python interpreter. --only-fixed keeps
       # the gate to what we can act on, so a new advisory with no fix cannot block a release.
-      # amd64 only: `load` cannot hold a multi-arch image, and both architectures install the same
-      # pinned packages and the same cosign release.
-      - name: Build a local copy to scan
+      #
+      # One scan build per published platform, because `load` holds one platform at a time and
+      # the two are not the same bytes: `apk upgrade` / `apk add` resolve against the live index
+      # separately for each architecture.
+      - name: Build a local amd64 copy to scan
         uses: docker/build-push-action@ca052bb54ab0790a636c9b5f226502c73d547a25  # v5.4.0
         with:
           context: .
           file: ${{ matrix.dockerfile }}
           platforms: linux/amd64
           load: true
-          tags: scan-target:local
+          tags: scan-target:amd64
           # On a release this is THE cold build: it resolves the Dockerfile's packages from the
-          # commit, and the push build below reuses these layers, so the bytes the gate passes are
+          # commit, and every build after it reuses these layers, so the bytes the gate passes are
           # the bytes that get signed. See Release Integrity in SECURITY.md.
           cache-from: ${{ !inputs.push && format('type=gha,scope={0}', matrix.dockerfile) || '' }}
           no-cache: ${{ inputs.push }}
+
+      - name: Build a local arm64 copy to scan
+        uses: docker/build-push-action@ca052bb54ab0790a636c9b5f226502c73d547a25  # v5.4.0
+        with:
+          context: .
+          file: ${{ matrix.dockerfile }}
+          platforms: linux/arm64
+          load: true
+          tags: scan-target:arm64
+          # No `no-cache`, so nothing in this job is resolved twice: a stage both platforms shared
+          # would come from the cold build above. Today they share none (even the cosign stage
+          # reads TARGETARCH), so every arm64 layer is built here, from the commit.
+          cache-from: ${{ !inputs.push && format('type=gha,scope={0}', matrix.dockerfile) || '' }}
 
       - name: Refuse a fixable High or Critical vulnerability
         env:
           # pinned by digest because a tag can be repointed and a digest cannot
           GRYPE: anchore/grype:v0.120.1@sha256:e4a44ef45d285b829ce6efe2642980329661bd2d18eab5fc539138d4adaebbbe
         run: |
-          docker run --rm -v /var/run/docker.sock:/var/run/docker.sock \
-            "$GRYPE" docker:scan-target:local --only-fixed --fail-on high
+          # every platform is scanned before the step fails, so one run reports all of them
+          failed=0
+          for target in scan-target:amd64 scan-target:arm64; do
+            echo "==> ${target}"
+            docker run --rm -v /var/run/docker.sock:/var/run/docker.sock \
+              "$GRYPE" "docker:${target}" --only-fixed --fail-on high || failed=1
+          done
+          exit "$failed"
 
       - name: Build and push Docker image
         id: build
@@ -159,10 +180,10 @@ jobs:
           # NO SHARED CACHE ON A RELEASE: both ends hang off NOT being a push. Why a `type=gha`
           # namespace is not this job's alone is in Release Integrity in SECURITY.md.
           #
-          # `no-cache` is deliberately absent. The builder's local layers are the cold scan build's,
-          # from this job and this commit, and reusing them is what keeps the signed image the one
-          # the vulnerability gate passed: both Dockerfiles `apk add` without a pinned index, so a
-          # second cold build here could resolve different packages from the ones just scanned.
+          # `no-cache` is deliberately absent. The builder's local layers are the scan builds', for
+          # both platforms, from this job and this commit, and reusing them is what keeps the
+          # signed image the one the vulnerability gate passed: both Dockerfiles `apk add` without
+          # a pinned index, so a fresh build here could resolve packages nobody scanned.
           cache-from: ${{ !inputs.push && format('type=gha,scope={0}', matrix.dockerfile) || '' }}
           cache-to: ${{ !inputs.push && format('type=gha,mode=max,scope={0}', matrix.dockerfile) || '' }}
 

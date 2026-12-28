@@ -395,25 +395,66 @@ def _builds_cold(step: dict, *, push: bool) -> bool:
     return _resolve((step.get("with") or {}).get("no-cache", False), _a_build(push=push)) == "true"
 
 
-def test_a_release_scans_a_cold_build_and_signs_the_layers_it_scanned() -> None:
-    # given the two builds the job runs, told apart by what they do rather than by their names
+def _scan_and_publish_builds() -> tuple[list[dict], dict]:
+    """The job's builds, told apart by what they do rather than by their names: the scan builds
+    load into the local engine, in workflow order, and the one publishing build pushes."""
     steps = _build_steps()
     scanned = [step for step in steps if (step.get("with") or {}).get("load")]
     published = [step for step in steps if "push" in (step.get("with") or {})]
-    assert len(scanned) == 1 and len(published) == 1, [step.get("name") for step in steps]
+    assert scanned and len(published) == 1, [step.get("name") for step in steps]
+    return scanned, published[0]
 
-    # then the scanned image is built from the commit rather than from a shared cache
+
+def _platforms(step: dict) -> set[str]:
+    return {p.strip() for p in str((step.get("with") or {}).get("platforms", "")).split(",") if p.strip()}
+
+
+def test_a_release_scans_a_cold_build_and_signs_the_layers_it_scanned() -> None:
+    # given the scan builds and the publishing build
+    scanned, published = _scan_and_publish_builds()
+
+    # then the first scan build, the one that resolves the packages, does so from the commit
     assert _builds_cold(scanned[0], push=True), (
         "the image the vulnerability gate reads is assembled from a cache on a release"
     )
 
-    # and the published one is NOT a second cold build: it reuses the builder's own layers from
-    # the scan above. Both Dockerfiles `apk add` without a pinned index, so a second cold build
-    # can resolve different packages, and the gate would then pass on bytes that are not signed
-    assert not _builds_cold(published[0], push=True), (
-        "the published build resolves its packages again, so the image that is signed need not be "
-        "the image that passed the gate"
+    # and nothing after it is a second cold build: each reuses the builder's own layers from the
+    # scan builds. Both Dockerfiles `apk add` without a pinned index, so a second cold build can
+    # resolve different packages, and the gate would then pass on bytes that are not signed
+    for later in [*scanned[1:], published]:
+        assert not _builds_cold(later, push=True), (
+            f"'{later.get('name')}' resolves its packages again, so the image that is signed need "
+            "not be the image that passed the gate"
+        )
+
+
+def test_every_published_platform_is_scanned() -> None:
+    # given the scan builds, each loading one platform, and the build that publishes
+    scanned, published = _scan_and_publish_builds()
+    for step in scanned:
+        assert len(_platforms(step)) == 1, f"'{step.get('name')}' loads {_platforms(step)}"
+
+    # then every platform that is pushed and signed was built for the gate first. `apk` resolves
+    # each architecture separately, so a scanned amd64 image says nothing about the arm64 one
+    covered = set().union(*(_platforms(step) for step in scanned))
+    assert _platforms(published) <= covered, (
+        f"published but never scanned: {sorted(_platforms(published) - covered)}"
     )
+
+
+def test_the_gate_reads_every_image_the_scan_builds_load() -> None:
+    # given the gate and the tags the scan builds load under
+    document = yaml.safe_load(_BUILD.read_text())
+    steps = [step for job in document["jobs"].values() for step in job.get("steps") or []]
+    gates = [step for step in steps if "GRYPE" in (step.get("env") or {})]
+    assert len(gates) == 1, "docker-build.yml has no single vulnerability gate step"
+    scanned, _ = _scan_and_publish_builds()
+
+    # then the gate scans each of them: a platform built for the gate and never handed to it
+    # would pass on nothing
+    for step in scanned:
+        tag = str(step["with"]["tags"])
+        assert tag in gates[0]["run"], f"the gate never scans {tag}, built by '{step.get('name')}'"
 
 
 # --- and what the other main-ref jobs run -------------------------------------------------------
