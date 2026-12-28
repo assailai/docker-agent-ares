@@ -338,6 +338,243 @@ async def test_run_task_fails_without_a_target_network(monkeypatch: pytest.Monke
     assert failed == ["missing target_network"]
 
 
+# --- task types: the agent runs the types it knows and fails the rest (ARES-2634) ---------------
+
+
+async def test_a_task_type_this_build_does_not_run_is_failed_and_never_scanned(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    failed: list[str] = []
+    started: list[str] = []
+
+    async def _task_failed(_s, _t, _task_id, reason):
+        failed.append(reason)
+
+    async def _task_started(_s, _t, task_id):
+        started.append(task_id)
+
+    async def _should_not_run(*_a, **_k):
+        raise AssertionError("a task of an unknown type must never be swept as a scan")
+
+    monkeypatch.setattr(main.control_plane, "task_failed", _task_failed)
+    monkeypatch.setattr(main.control_plane, "task_started", _task_started)
+    monkeypatch.setattr(main.scan, "scan_cidr", _should_not_run)
+    monkeypatch.setattr(main.network_survey, "run_survey", _should_not_run)
+
+    await main._run_task(
+        "tok", {"id": "t1", "task_type": "udp_sweep", "target_network": "10.0.0.0/24"}
+    )
+
+    assert started == []
+    assert len(failed) == 1
+    assert "does not run 'udp_sweep' tasks" in failed[0]
+    assert main.settings.agent_version in failed[0]
+
+
+@pytest.mark.parametrize("task_type", [None, "local_network_scan"])
+async def test_a_scan_task_is_still_a_scan_with_or_without_its_type(
+    monkeypatch: pytest.MonkeyPatch, task_type: str | None
+) -> None:
+    scanned: list[str] = []
+
+    async def _fake_scan(cidr, _ports, **_kwargs):
+        scanned.append(cidr)
+        return []
+
+    monkeypatch.setattr(main.control_plane, "task_started", _noop)
+    monkeypatch.setattr(main.control_plane, "task_completed", _noop)
+    monkeypatch.setattr(main.control_plane, "task_progress", _noop)
+    monkeypatch.setattr(main.scan, "scan_cidr", _fake_scan)
+    task = {"id": "t1", "target_network": "10.0.0.0/24"}
+    if task_type is not None:
+        task["task_type"] = task_type
+
+    await main._run_task("tok", task)
+
+    assert scanned == ["10.0.0.0/24"]
+
+
+@dataclass
+class _SurveyPosts:
+    started: list[str] = field(default_factory=list)
+    completed: list[tuple[list[dict], dict | None]] = field(default_factory=list)
+    failed: list[str] = field(default_factory=list)
+    released: list[str] = field(default_factory=list)
+    progress: list[int] = field(default_factory=list)
+
+
+def _survey_posts(monkeypatch: pytest.MonkeyPatch) -> _SurveyPosts:
+    posts = _SurveyPosts()
+
+    async def _started(_s, _t, task_id):
+        posts.started.append(task_id)
+
+    async def _completed(_s, _t, _task_id, hosts, *, host_evidence=None, survey=None):
+        posts.completed.append((hosts, survey))
+
+    async def _failed(_s, _t, _task_id, reason):
+        posts.failed.append(reason)
+
+    async def _released(*, settings, token, task_id):
+        posts.released.append(task_id)
+
+    async def _progress(_s, _t, _task_id, *, percent, **_kw):
+        posts.progress.append(percent)
+
+    monkeypatch.setattr(main.control_plane, "task_started", _started)
+    monkeypatch.setattr(main.control_plane, "task_completed", _completed)
+    monkeypatch.setattr(main.control_plane, "task_failed", _failed)
+    monkeypatch.setattr(main.control_plane, "task_released", _released)
+    monkeypatch.setattr(main.control_plane, "task_progress", _progress)
+    return posts
+
+
+def _survey_task(survey: object) -> dict:
+    return {
+        "id": "s1",
+        "task_type": "network_survey",
+        "target_network": "10.5.0.0/24",
+        "tool_config": {"survey": survey},
+    }
+
+
+async def test_a_survey_task_runs_the_survey_and_reports_it_in_the_complete_body(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    posts = _survey_posts(monkeypatch)
+    seen: dict[str, object] = {}
+
+    async def _fake_survey(request, **kwargs):
+        seen.update(kwargs, request=request)
+        kwargs["on_progress"](40)
+        return main.network_survey.NetworkSurveyResult(hosts_scanned=254)
+
+    monkeypatch.setattr(main.network_survey, "run_survey", _fake_survey)
+    monkeypatch.setattr(main.settings, "networks", "")
+
+    await main._run_task("tok", _survey_task({"cidrs": ["10.5.0.0/24"], "budget_seconds": 600}))
+
+    assert posts.started == ["s1"]
+    assert posts.failed == []
+    ((hosts, survey),) = posts.completed
+    assert hosts == []  # ares settles a survey from its result alone, never the inventory
+    assert survey is not None and survey["hosts_scanned"] == 254 and survey["version"] == 1
+    assert seen["authorize"] is main._authorized_target  # the scan task's own scope rule
+    assert seen["reach_ceiling"] is None  # no ARES_NETWORKS, no ceiling beyond private space
+    assert seen["request"].budget_seconds == 600
+
+
+async def test_a_survey_holds_must_not_reach_ranges_to_ares_networks(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _survey_posts(monkeypatch)
+    seen: dict[str, object] = {}
+
+    async def _fake_survey(_request, **kwargs):
+        seen.update(kwargs)
+        return main.network_survey.NetworkSurveyResult()
+
+    monkeypatch.setattr(main.network_survey, "run_survey", _fake_survey)
+    monkeypatch.setattr(main.settings, "networks", "10.5.0.0/16, not-a-cidr")
+
+    await main._run_task("tok", _survey_task({"cidrs": ["10.5.0.0/24"]}))
+
+    assert seen["reach_ceiling"] == [ipaddress.ip_network("10.5.0.0/16")]
+
+
+def test_an_ares_networks_with_nothing_parseable_is_an_empty_ceiling_not_none(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(main.settings, "networks", "nope")
+    assert main._operator_ceiling() == []
+    monkeypatch.setattr(main.settings, "networks", "")
+    assert main._operator_ceiling() is None
+
+
+async def test_a_survey_this_agent_will_not_run_fails_before_it_starts(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    posts = _survey_posts(monkeypatch)
+
+    async def _should_not_run(*_a, **_k):
+        raise AssertionError("a survey that failed validation must never run")
+
+    monkeypatch.setattr(main.network_survey, "run_survey", _should_not_run)
+
+    await main._run_task("tok", _survey_task({"cidrs": ["8.8.8.0/24"]}))
+
+    assert posts.started == []
+    assert len(posts.failed) == 1
+    assert posts.failed[0].startswith("bad survey: cidrs")
+    assert "not an internal range" in posts.failed[0]
+
+
+async def test_a_survey_that_raises_is_reported_failed(monkeypatch: pytest.MonkeyPatch) -> None:
+    posts = _survey_posts(monkeypatch)
+
+    async def _boom(*_a, **_k):
+        raise RuntimeError("resolver exploded")
+
+    monkeypatch.setattr(main.network_survey, "run_survey", _boom)
+
+    await main._run_task("tok", _survey_task({"cidrs": ["10.5.0.0/24"]}))
+
+    assert posts.started == ["s1"]
+    assert posts.failed == ["RuntimeError: resolver exploded"]
+    assert posts.completed == []
+
+
+async def test_a_pause_mid_survey_hands_the_task_back(monkeypatch: pytest.MonkeyPatch) -> None:
+    posts = _survey_posts(monkeypatch)
+    surveying, cancelled = asyncio.Event(), []
+
+    async def _never_ending(*_a, **_k):
+        surveying.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            cancelled.append(True)
+            raise
+
+    monkeypatch.setattr(main.network_survey, "run_survey", _never_ending)
+
+    running = asyncio.create_task(main._run_task("tok", _survey_task({"cidrs": ["10.5.0.0/24"]})))
+    await surveying.wait()
+    main._paused.set()
+    await running
+
+    assert cancelled == [True]
+    assert posts.released == ["s1"]
+    assert posts.completed == [] and posts.failed == []
+
+
+async def test_a_survey_end_to_end_reports_the_range_it_refused_and_sweeps_the_rest(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # the real survey, with the sweep's connect scripted: nothing leaves the box
+    posts = _survey_posts(monkeypatch)
+    probed: list[tuple[str, int]] = []
+
+    async def _connect(ip: str, port: int, _timeout: float) -> str:
+        probed.append((ip, port))
+        return "open" if (ip, port) == ("10.5.0.1", 80) else "down"
+
+    monkeypatch.setattr(main.scan, "_connect", _connect)
+    monkeypatch.setattr(main.settings, "networks", "10.5.0.0/16")
+    monkeypatch.setattr(main.settings, "identify", False)  # no PTR or NetBIOS from a test
+
+    await main._run_task(
+        "tok", _survey_task({"cidrs": ["10.5.0.0/30", "10.6.0.0/30"], "tcp_ports": [80]})
+    )
+
+    ((_, survey),) = posts.completed
+    assert survey is not None
+    assert list(survey["refused_cidrs"]) == ["10.6.0.0/30"]
+    assert "ARES_NETWORKS" in survey["refused_cidrs"]["10.6.0.0/30"]
+    assert [(h["ip"], h["open"]) for h in survey["hosts"]] == [("10.5.0.1", [80])]
+    assert {ip for ip, _ in probed} == {"10.5.0.1", "10.5.0.2"}
+
+
 # --- scan scope: the agent checks the destination it was told to scan ---------------------------
 #
 # the agent is the last thing between an instruction and a customer's network, so it re-checks the

@@ -25,8 +25,17 @@ from urllib.parse import urlparse
 
 import httpx
 
-from agent import control_plane, netdetect, reach_schedule, reachability, scan, tlsconf
+from agent import (
+    control_plane,
+    netdetect,
+    network_survey,
+    reach_schedule,
+    reachability,
+    scan,
+    tlsconf,
+)
 from agent.config import settings
+from agent.control_plane import TaskType
 from agent.health.system_metrics import read_cpu_percent, read_memory_percent
 from agent.hostpins import HostPins
 from agent.identify import IdentityProbe
@@ -734,7 +743,7 @@ def _apply_operational_mode(mode: object) -> None:
         _paused.clear()
 
 
-async def _unless_paused(work: asyncio.Task[list[dict]]) -> list[dict] | None:
+async def _unless_paused[T](work: asyncio.Task[T]) -> T | None:
     """The result of ``work``, or None once the agent is paused first, with ``work`` cancelled.
 
     A cancellation of the caller (the process shutting down) cancels ``work`` too and re-raises, so
@@ -770,8 +779,42 @@ async def _hand_back(token: str, task_id: str) -> None:
         logger.warning("Could not hand task %s back (%s); its lease will.", task_id, exc)
 
 
+#: the task types this build runs. Anything else is failed on sight, never run as the scan it is
+#: not: before 3.20.0 every task was swept as a local_network_scan of its target_network, which
+#: would have turned a task type this build has never heard of into a scan nobody asked for.
+_HANDLED_TASK_TYPES = frozenset(TaskType)
+
+
+def _operator_ceiling() -> list[_Network] | None:
+    """ARES_NETWORKS, parsed, or None when it is unset (see dial_guard.segment_refusal).
+
+    A value with no parseable entry is an empty list, not None: the operator set a ceiling, and a
+    typo must not quietly lift it.
+    """
+    configured = settings.network_overrides()
+    if not configured:
+        return None
+    ceiling, _ = _parse_networks(configured)
+    return ceiling
+
+
 async def _run_task(token: str, task: dict) -> None:
     task_id = task["id"]
+    # a control plane that predates task types sends none, and every task it sends is a scan
+    task_type = task.get("task_type") or TaskType.LOCAL_NETWORK_SCAN
+    if task_type not in _HANDLED_TASK_TYPES:
+        logger.warning("Refused task %s: this agent does not run %r tasks", task_id, task_type)
+        await control_plane.task_failed(
+            settings,
+            token,
+            task_id,
+            reason=f"this agent (version {settings.agent_version}) does not run {task_type!r} "
+            "tasks; update the agent",
+        )
+        return
+    if task_type == TaskType.NETWORK_SURVEY:
+        await _run_survey_task(token, task)
+        return
     cidr = task.get("target_network")
     config = task.get("tool_config") or {}
     if not cidr:
@@ -888,6 +931,87 @@ async def _run_task(token: str, task: dict) -> None:
             inventory.cancel()
         # nor a percentage still waiting to be sent: the report that settled the task set its
         # progress, and the server ignores a progress post for a task that is no longer running
+        await percentages.close()
+
+
+async def _run_survey_task(token: str, task: dict) -> None:
+    """Run a Network Assessment's survey (agent.network_survey) and report it.
+
+    The request is validated before task_started, like a scan task's tool_config, so a survey this
+    agent will not run is never reported as one it began. Scope is checked per range inside the
+    survey instead of up front: one refused range is reported in the result and the rest still
+    runs, which is what lets an operator see exactly which range this agent would not touch.
+    """
+    task_id = task["id"]
+    config = task.get("tool_config") or {}
+    try:
+        request = network_survey.parse_request(config.get("survey"))
+    except network_survey.SurveyRequestError as exc:
+        logger.warning("Refused survey task %s: %s", task_id, exc)
+        await control_plane.task_failed(settings, token, task_id, reason=f"bad survey: {exc}")
+        return
+    await control_plane.task_started(settings, token, task_id)
+
+    async def _report(percent: int) -> None:
+        # best-effort, as for a scan: a dropped percentage never fails the survey. Percent only:
+        # ares ignores hosts streamed by a survey, which belong to the run, not the inventory.
+        try:
+            await control_plane.task_progress(settings, token, task_id, percent=percent)
+        except Exception as exc:  # noqa: BLE001 - a dropped progress post is not fatal
+            logger.debug("progress report for task %s failed: %s", task_id, exc)
+
+    percentages = ProgressReporter(_report, min_interval=settings.progress_min_interval)
+    sweep = network_survey.SweepSettings(
+        concurrency=_scan_limits["concurrency"],
+        connect_timeout=settings.scan_connect_timeout,
+        discovery_timeout=settings.scan_discovery_timeout,
+        max_hosts=settings.scan_max_hosts,
+        chunk_prefix=settings.scan_chunk_prefix,
+        reverse_dns=settings.identify and settings.identify_reverse_dns,
+        netbios=settings.identify and settings.identify_netbios,
+        dns_timeout=settings.identify_dns_timeout,
+        netbios_timeout=settings.identify_netbios_timeout,
+    )
+    try:
+        logger.info(
+            "Surveying %s across %d port(s), %d must-not-reach rule(s), budget %ds",
+            ", ".join(request.cidrs),
+            len(request.tcp_ports),
+            len(request.must_not_reach),
+            request.budget_seconds,
+        )
+        result = await _unless_paused(
+            asyncio.create_task(
+                network_survey.run_survey(
+                    request,
+                    authorize=_authorized_target,
+                    reach_ceiling=_operator_ceiling(),
+                    sweep=sweep,
+                    on_progress=percentages.update,
+                )
+            )
+        )
+        if result is None:
+            logger.warning("Paused mid-survey; handing task %s back.", task_id)
+            await _hand_back(token, task_id)
+            return
+        await control_plane.task_completed(settings, token, task_id, [], survey=result.as_wire())
+        logger.info(
+            "Reported the survey for task %s: %d answering host(s) of %d swept, %d domain "
+            "controller(s), %d must-not-reach test(s)%s",
+            task_id,
+            len(result.hosts),
+            result.hosts_scanned,
+            len(result.domain_controllers),
+            len(result.reach_tests),
+            ", cut short by its time budget" if result.budget_exhausted else "",
+        )
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:  # noqa: BLE001 - report any survey failure instead of dropping it
+        logger.error("Survey task %s failed: %s", task_id, exc)
+        await control_plane.task_failed(settings, token, task_id, f"{type(exc).__name__}: {exc}")
+    finally:
         await percentages.close()
 
 

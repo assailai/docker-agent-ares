@@ -700,3 +700,30 @@ def test_ares_networks_is_a_ceiling_for_assessed_ranges_too() -> None:
 def test_an_ares_networks_that_parses_to_nothing_refuses_everything() -> None:
     reason = dial_guard.segment_refusal(ipaddress.ip_network("10.0.1.0/24"), ceiling=[])
     assert reason is not None and "none of it parses" in reason
+
+
+# --- never_dialled_within: the sweep's up-front exclusion of the never-dial list (ARES-2634) ----
+
+
+def test_a_cgnat_range_carries_the_metadata_address_as_never_dialled() -> None:
+    parts = dial_guard.never_dialled_within(ipaddress.IPv4Network("100.64.0.0/10"))
+    assert ipaddress.IPv4Network("100.100.100.200/32") in parts
+    assert dial_guard.never_dialled_within(ipaddress.IPv4Network("10.0.0.0/8")) == []
+
+
+@pytest.mark.parametrize(
+    "address",
+    ["0.0.0.1", "127.0.0.1", "169.254.169.254", "169.254.1.1", "224.0.0.1", "239.255.255.250",
+     "240.0.0.1", "255.255.255.255", "192.0.0.192", "198.18.0.1", "100.100.100.200"],
+)  # fmt: skip
+def test_every_address_the_guard_refuses_is_inside_the_never_dialled_networks(address: str) -> None:
+    # the two must not drift: what _classify refuses, the sweep must already have left out
+    assert dial_guard.forbidden_class(address) is not None
+    parts = dial_guard.never_dialled_within(ipaddress.IPv4Network(f"{address}/32"))
+    assert parts, address
+
+
+def test_every_never_dialled_network_is_refused_by_the_guard_end_to_end() -> None:
+    for network in dial_guard._NEVER_DIALLED_V4:
+        for address in (network.network_address, network.broadcast_address):
+            assert dial_guard.forbidden_class(str(address)) is not None, (network, address)

@@ -16,6 +16,10 @@ httpx[http2]==0.28.1
 certifi==2026.10.19
 # WebSocket client for the data-plane tunnel.
 websockets==14.1
+# DNS SRV lookups for the Network Assessment survey (ARES-2634): the agent finds a domain's
+# controllers through _ldap._tcp.dc._msdcs.<domain> on its own resolver, which the stdlib cannot
+# ask (getaddrinfo answers A/AAAA only). Pure Python, no dependencies of its own.
+dnspython==2.9.2
 
 # Config + env loading.
 python-dotenv==1.0.1

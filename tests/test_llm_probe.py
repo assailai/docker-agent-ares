@@ -120,3 +120,8 @@ def test_manager_holds_llm_hosts_and_idle_grace() -> None:
         manager.stop()
 
     asyncio.run(go())
+
+
+def test_network_survey_capability_is_reported() -> None:
+    # ares refuses to launch a Network Assessment on an agent that does not report it (ARES-2634)
+    assert "network_survey" in CAPABILITIES

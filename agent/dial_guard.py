@@ -216,6 +216,32 @@ def forbidden_class(address: str) -> Forbidden | None:
     return _judge(parsed)
 
 
+# The IPv4 space _classify refuses, as networks, so a sweep can leave it out before it starts
+# rather than discover it one refused connect at a time. tests/test_dial_guard.py holds the two to
+# each other in both directions.
+_NEVER_DIALLED_V4: tuple[ipaddress.IPv4Network, ...] = (
+    _THIS_NETWORK,
+    ipaddress.IPv4Network("127.0.0.0/8"),  # loopback
+    ipaddress.IPv4Network("169.254.0.0/16"),  # link-local
+    ipaddress.IPv4Network("224.0.0.0/4"),  # multicast
+    ipaddress.IPv4Network(_LIMITED_BROADCAST),
+    *(net for net in _SPECIAL_PURPOSE if isinstance(net, ipaddress.IPv4Network)),
+    *(
+        ipaddress.IPv4Network(address)
+        for address in sorted(a for a in CLOUD_METADATA_ADDRESSES if a.version == 4)
+    ),
+)
+
+
+def never_dialled_within(network: ipaddress.IPv4Network) -> list[ipaddress.IPv4Network]:
+    """The parts of ``network`` this guard never dials, for a sweep to exclude up front.
+
+    The Network Assessment survey's sweep connects with :mod:`agent.scan`, which does not consult
+    this module per connect; this is how it still never dials 100.100.100.200 in a CGNAT range.
+    """
+    return [net for net in _NEVER_DIALLED_V4 if net.overlaps(network)]
+
+
 def needs_local_evidence(address: str) -> bool:
     """Whether ``address`` may only be dialled on this agent's own evidence of it.
 
