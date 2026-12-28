@@ -2,7 +2,7 @@
 
 Reads the desired version from the shared file the agent writes, and on drift verifies the
 target image's signature and applies it via the platform (Docker recreate / k8s rolling
-update). The agent stays unprivileged; only this updater touches the runtime.
+update / Cloud Run revision). The agent stays unprivileged; only this updater touches the runtime.
 
 The agent moves first. The updater follows to the same release once the agent is on it (in the same
 tick when both are behind), verified against the same signer, so a fix in the updater reaches every
@@ -23,6 +23,7 @@ from pydantic import BaseModel
 
 from updater import tlsconf, verify
 from updater.backend import Backend, Role, SelfInspection, UpdatePlan
+from updater.cloudrun import CloudRunBackend
 from updater.config import repo_of, settings, tag_of
 from updater.dockerd import DockerBackend
 from updater.kube import K8sBackend
@@ -30,7 +31,7 @@ from updater.kube import K8sBackend
 logger = logging.getLogger("ares.updater")
 
 # k8s wins if both somehow look available (e.g. a socket mounted inside a pod).
-_BACKENDS: list[Backend] = [K8sBackend(), DockerBackend()]
+_BACKENDS: list[Backend] = [K8sBackend(), CloudRunBackend(), DockerBackend()]
 
 
 def _configure_logging() -> None:
@@ -463,7 +464,8 @@ def main() -> None:
     backend = _pick_backend()
     if backend is None:
         logger.error(
-            "no Docker socket and not running in Kubernetes; the updater cannot apply updates."
+            "no Docker socket, and not running in Kubernetes or a Cloud Run worker pool; the updater "
+            "cannot apply updates."
         )
         raise SystemExit(1)
     logger.info(

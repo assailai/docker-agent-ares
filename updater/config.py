@@ -11,7 +11,8 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 class UpdaterSettings(BaseSettings):
     model_config = SettingsConfigDict(env_prefix="ARES_UPDATE_", extra="ignore")
 
-    # the agent container (docker) / Deployment + container (k8s) this updater keeps current.
+    # the agent container (docker) / Deployment + container (k8s) / worker pool (Cloud Run) this
+    # updater keeps current.
     # the alias accepts the documented ARES_UPDATE_CONTAINER as well as ARES_UPDATE_CONTAINER_NAME.
     container_name: str = Field(
         default="ares-agent",
@@ -24,9 +25,10 @@ class UpdaterSettings(BaseSettings):
     target_file: Path = Field(default=Path("/data/update-target.json"))
     poll_seconds: float = 30.0
 
-    # the updater's own container (docker) / its sidecar in the agent Deployment (k8s). Once the
-    # agent is on the target release, the updater moves itself there too (ARES-2049); every install
-    # path (scripts/bootstrap.sh, docker-compose.yml, deploy/k8s) gives it this name.
+    # the updater's own container (docker) / its sidecar in the agent Deployment (k8s) / its worker
+    # pool (Cloud Run). Once the agent is on the target release, the updater moves itself there too
+    # (ARES-2049); every install path (scripts/bootstrap.sh, docker-compose.yml, deploy/k8s, the
+    # Cloud Run commands) gives it this name.
     self_container_name: str = "ares-updater"
     # off for a host whose updater is managed some other way (GitOps, change control): the agent
     # still updates, the updater stays on what was installed.

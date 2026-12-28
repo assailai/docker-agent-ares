@@ -53,6 +53,7 @@ from updater.backend import (
     Role,
     SelfInspection,
     UpdatePlan,
+    read_restore_point,
 )
 from updater.config import UpdaterSettings
 
@@ -146,7 +147,7 @@ class K8sBackend:
                 deadline = 0.0
             if time.time() < deadline:
                 return  # still inside the window the patch allowed it
-            previous = _read_restore_point(raw)
+            previous = read_restore_point(raw)
             if previous is None:
                 _patch(kube, settings, {"metadata": {"annotations": _cleared()}})
                 return
@@ -310,27 +311,6 @@ def _stamp_and_clear(release: str | None) -> dict[str, str | None]:
     if release:
         annotations[AGENT_RELEASE_KEY] = release
     return annotations
-
-
-def _read_restore_point(raw: str) -> list[dict] | None:
-    """The previous container images recorded at the last update, or None when the annotation is not
-    a readable list of ``{name, image}`` (logged as the reason to clear it).
-
-    Only ``name`` and ``image`` are carried out of each entry, never the whole dict, so nothing in
-    the annotation beyond those two can ride back into the pod template on a restore.
-    """
-    try:
-        parsed = json.loads(raw)
-    except ValueError:
-        logger.error("restore point %r is not readable; clearing it", raw[:200])
-        return None
-    if not isinstance(parsed, list) or not all(
-        isinstance(c, dict) and isinstance(c.get("name"), str) and isinstance(c.get("image"), str)
-        for c in parsed
-    ):
-        logger.error("restore point %r is not a container list; clearing it", raw[:200])
-        return None
-    return [{"name": c["name"], "image": c["image"]} for c in parsed]
 
 
 def _get_deployment(kube: httpx.Client, settings: UpdaterSettings) -> dict | None:

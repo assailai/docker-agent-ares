@@ -228,6 +228,183 @@ that is what an admission policy (Kyverno, Sigstore's policy-controller) is for.
 To opt out of auto-update, delete the `ares-updater` container plus its ServiceAccount, Role, and
 RoleBinding, and update the image through your own pipeline instead.
 
+### Option E: Google Cloud Run
+
+For a Google Cloud project with no GKE and no VMs. The agent runs as a Cloud Run **worker pool**,
+which is Cloud Run's always-on container with no port. Cloud Build, Cloud Run functions, jobs and
+services do not fit: they run and stop, or wait for requests, while the agent has to stay up to
+heartbeat and hold its tunnel.
+
+You need a VPC subnet of /26 or larger in the region, with a route to what the agent should reach.
+If you use Terraform, go to [With Terraform](#with-terraform). Otherwise run this in
+[Cloud Shell](https://shell.cloud.google.com), which has everything it uses. Fill in the first two
+lines; the rest works as it is.
+
+```bash
+export PROJECT=<project-id> REGION=<region> NETWORK=<vpc-name> SUBNET=<subnet-name>
+export ARES_TOKEN=<your-registration-token>
+
+# verify both images, and write the digests cosign checked to .env
+curl -fsSLO https://raw.githubusercontent.com/assailai/docker-agent-ares/v3.19.0/scripts/verify-images.sh
+ARES_VERSION=3.19.0 bash verify-images.sh && . ./.env
+
+gcloud config set project "$PROJECT"
+gcloud services enable run.googleapis.com compute.googleapis.com secretmanager.googleapis.com \
+  storage.googleapis.com iam.googleapis.com artifactregistry.googleapis.com
+
+# Cloud Run reaches Docker Hub through a shared mirror that often refuses all but popular images,
+# so pull through a repository of your own; the digests stay the ones verified above
+gcloud artifacts repositories create ares-docker-hub --location "$REGION" \
+  --repository-format docker --mode remote-repository --remote-docker-repo DOCKER-HUB
+HUB="$REGION-docker.pkg.dev/$PROJECT/ares-docker-hub"
+
+# who the agent runs as, its token, and a private bucket for its identity
+AGENT_SA="ares-agent@$PROJECT.iam.gserviceaccount.com" BUCKET="$PROJECT-ares-agent"
+gcloud iam service-accounts create ares-agent
+gcloud secrets create ares-agent-token
+printf %s "$ARES_TOKEN" | gcloud secrets versions add ares-agent-token --data-file=-
+gcloud secrets add-iam-policy-binding ares-agent-token \
+  --member "serviceAccount:$AGENT_SA" --role roles/secretmanager.secretAccessor
+gcloud storage buckets create "gs://$BUCKET" --location "$REGION" \
+  --uniform-bucket-level-access --public-access-prevention --soft-delete-duration 0
+gcloud storage buckets add-iam-policy-binding "gs://$BUCKET" \
+  --member "serviceAccount:$AGENT_SA" --role roles/storage.objectUser
+# it holds the agent's own login, which everybody who can view the project could otherwise read
+gcloud storage buckets remove-iam-policy-binding "gs://$BUCKET" \
+  --member "projectViewer:$PROJECT" --role roles/storage.legacyObjectReader
+
+gcloud run worker-pools deploy ares-agent --region "$REGION" \
+  --image "$HUB/${ARES_AGENT_DIGEST#docker.io/}" --service-account "$AGENT_SA" \
+  --instances 1 --cpu 1 --memory 512Mi \
+  --network "$NETWORK" --subnet "$SUBNET" --vpc-egress private-ranges-only \
+  --set-secrets ARES_TOKEN=ares-agent-token:latest \
+  --add-volume "name=data,type=cloud-storage,bucket=$BUCKET,mount-options=uid=10001;gid=10001" \
+  --add-volume-mount volume=data,mount-path=/data
+```
+
+Watch it come online with
+`gcloud run worker-pools logs read ares-agent --region "$REGION"`.
+
+If the bucket cannot be created because somebody else has that name, stop and choose another
+`BUCKET`: the agent keeps its login there. Keep `--instances 1`: two instances would be two agents
+sharing one identity. The `uid` and `gid` are the user the image runs as, and without them the agent
+cannot write its identity.
+
+**Auto-update** is a second worker pool. It has its own service account because containers that
+share one share its rights, and the agent must not be able to replace its own image. Leave this
+block out if images may only change through your own pipeline.
+
+```bash
+UPDATER_SA="ares-updater@$PROJECT.iam.gserviceaccount.com"
+gcloud iam service-accounts create ares-updater
+gcloud storage buckets add-iam-policy-binding "gs://$BUCKET" \
+  --member "serviceAccount:$UPDATER_SA" --role roles/storage.objectViewer
+
+gcloud run worker-pools deploy ares-updater --region "$REGION" \
+  --image "$HUB/${ARES_UPDATER_DIGEST#docker.io/}" --service-account "$UPDATER_SA" \
+  --instances 1 --cpu 1 --memory 512Mi \
+  --add-volume "name=data,type=cloud-storage,bucket=$BUCKET,readonly=true" \
+  --add-volume-mount volume=data,mount-path=/data
+
+# it may read the images and their signatures, update these two pools, and run them as these two
+# service accounts; nothing else
+gcloud artifacts repositories add-iam-policy-binding ares-docker-hub --location "$REGION" \
+  --member "serviceAccount:$UPDATER_SA" --role roles/artifactregistry.reader
+for NAME in ares-agent ares-updater; do
+  gcloud run worker-pools add-iam-policy-binding "$NAME" --region "$REGION" \
+    --member "serviceAccount:$UPDATER_SA" --role roles/run.developer
+  gcloud iam service-accounts add-iam-policy-binding "$NAME@$PROJECT.iam.gserviceaccount.com" \
+    --member "serviceAccount:$UPDATER_SA" --role roles/iam.serviceAccountUser
+done
+```
+
+- **Updating by hand:** verify the new release and set `HUB` as above, then `gcloud run worker-pools
+  update ares-agent --region "$REGION" --image "$HUB/${ARES_AGENT_DIGEST#docker.io/}"`. If you run
+  `ares-updater`, move it first, the same way with `$ARES_UPDATER_DIGEST`: left on an older release, it
+  takes the agent back to the last one it installed itself.
+- **An updater that keeps crashing** after it has updated itself stays that way, because Cloud Run has
+  already stopped the one before it. The agent is not affected. Find the previous revision with
+  `gcloud run worker-pools revisions list --worker-pool ares-updater --region "$REGION"`, and give its
+  image to `gcloud run worker-pools update ares-updater --region "$REGION" --image`.
+- **One agent per project:** the names above are fixed, so installing again with another token replaces
+  the agent that is there.
+- **`toomanyrequests`** on a deploy is Docker Hub limiting anonymous downloads. Try again later, or
+  give the `ares-docker-hub` repository a Docker Hub login.
+- **What it finds:** the /16 its own subnet is in, and any other private network that answers its
+  probe, which takes up to ten minutes. If a network you want tested is not found, name it: add
+  `--set-env-vars '^;^ARES_NETWORKS=10.20.0.0/16,10.30.0.0/16'` to the agent's deploy. It then scans
+  those and nothing else.
+- **Firewall:** the agent's traffic comes from the subnet's range, so allow that range to the hosts
+  you want tested. Only private ranges go through the VPC. Ares itself is reached over HTTPS
+  directly; with `--vpc-egress all-traffic` the VPC needs Cloud NAT.
+- **Shared VPC:** set `NETWORK` and `SUBNET` to their full names,
+  `projects/HOST_PROJECT/global/networks/NAME` and
+  `projects/HOST_PROJECT/regions/REGION/subnetworks/NAME`. The host project's administrator must
+  first grant `roles/compute.networkUser` to your project's Cloud Run service agent,
+  `service-PROJECT_NUMBER@serverless-robot-prod.iam.gserviceaccount.com`.
+- **Cost:** each pool is billed for one vCPU and 512 MB all the time, about $31 a month at the
+  us-central1 list price.
+- **A `gcloud` of your own** may stop at `No module named 'grpc'`. Homebrew's does; Cloud Shell's
+  does not.
+
+To remove it all:
+
+```bash
+(
+PROJECT=<project-id> REGION=<region>
+export CLOUDSDK_CORE_PROJECT="$PROJECT" CLOUDSDK_CORE_DISABLE_PROMPTS=1
+gcloud run worker-pools delete ares-updater --region "$REGION"
+gcloud run worker-pools delete ares-agent --region "$REGION"
+gcloud storage rm --recursive "gs://$PROJECT-ares-agent"
+gcloud secrets delete ares-agent-token
+gcloud artifacts repositories delete ares-docker-hub --location "$REGION"
+gcloud iam service-accounts delete "ares-updater@$PROJECT.iam.gserviceaccount.com"
+gcloud iam service-accounts delete "ares-agent@$PROJECT.iam.gserviceaccount.com"
+)
+```
+
+#### With Terraform
+
+`deploy/cloudrun` is a module that creates all of the above, for Terraform 1.4 or later (or OpenTofu)
+with version 7.4 or later of the `google` provider. First check the images, wherever you have Docker or
+Podman. This prints the two digests to use:
+
+```bash
+curl -fsSLO https://raw.githubusercontent.com/assailai/docker-agent-ares/v3.19.0/scripts/verify-images.sh
+ARES_VERSION=3.19.0 bash verify-images.sh && cat .env
+```
+
+Then add this to your configuration and apply it:
+
+```hcl
+variable "ares_token" {
+  type      = string
+  sensitive = true
+}
+
+module "ares_agent" {
+  source = "github.com/assailai/docker-agent-ares//deploy/cloudrun?ref=v3.19.0"
+
+  project       = "<project-id>"
+  region        = "<region>"
+  network       = "<vpc-name>"
+  subnet        = "<subnet-name>"
+  token         = var.ares_token # your registration token: TF_VAR_ares_token=...
+  agent_image   = "<ARES_AGENT_DIGEST>"
+  updater_image = "<ARES_UPDATER_DIGEST>" # leave out to change images only through Terraform
+}
+```
+
+- **Updates.** With `updater_image` set, the agent and the updater keep themselves on the current
+  release, and Terraform leaves the images they moved to alone. Without it, update by changing
+  `agent_image`. Changing either one replaces that worker pool; the agent keeps its identity.
+- **Settings** from [Configuration](#configuration) go in `settings`, such as
+  `settings = { ARES_NETWORKS = "10.20.0.0/16,10.30.0.0/16" }`.
+- **Keep the token** where it is after the install. It works once, so it is spent, but another one there
+  enrolls a new agent in place of this one.
+- **The notes above** on what the agent finds, firewalls, Shared VPC and cost apply here too.
+  `terraform destroy` removes everything it created.
+
 ### Reading the cluster's API (optional)
 
 Ares already names a pod after the Service and namespace in its DNS record, such as
@@ -307,7 +484,8 @@ The default scope, `reachable`, answers the second question from three sources:
    route for, plus the /24 of every address it has exchanged a frame with. Free, and it is exactly
    the corporate case: a static route pointing 10.20.0.0/16 at the router. Its blind spot is the
    ordinary bridge-networked container, which has its own network namespace and so sees only its
-   own bridge and a default route.
+   own bridge and a default route. Not used on Google Cloud Run, whose table sends all of private
+   space to the VPC whatever the VPC holds.
 3. **An active probe of private space** (10/8, 172.16/12, 192.168/16 and RFC 6598 100.64/10),
    which is what covers that blind spot: it tests reachability rather than inferring it, so it
    works the same in a bridge-networked container, under host networking, and in Kubernetes. It
@@ -642,6 +820,10 @@ the platform access, verifies the target image's signature, and applies it:
   confirmed up before the old container is removed, so a bad version never takes the agent down).
 - **Kubernetes** (`deploy/k8s/ares-agent.yaml`): the updater runs as a sidecar with a
   ServiceAccount scoped to patch only the agent Deployment, triggering a native rolling update.
+- **Google Cloud Run** ([Option E](#option-e-google-cloud-run)): the updater is a worker pool of its
+  own, allowed to update only the agent's pool and its own. Cloud Run calls a pool ready even when
+  its container keeps crashing, so the updater waits until the new agent has reached Ares, and puts
+  the previous image back if it has not within seven minutes. The agent is offline for that long.
 - **Podman** (RHEL, Fedora): there is no `/var/run/docker.sock`. The updater talks to Podman's own
   API socket instead, which `scripts/bootstrap.sh` enables for you (`podman.socket`, system-wide
   as root or per-user when rootless). Running by hand or with Compose, enable it yourself and mount
@@ -780,13 +962,12 @@ command in the lock's own header, or the build fails on a hash it was not given.
 
 `agent/__version__.py` is the trigger. Bump it, move the pins that name the old version
 (`scripts/bootstrap.sh`, `scripts/verify-images.sh`, `docker-compose.yml`,
-`deploy/k8s/ares-agent.yaml`), and merge to `main`. `auto-tag.yml` then creates the `v<version>`
+`deploy/k8s/ares-agent.yaml`, and Option E of this README), and merge to `main`. `auto-tag.yml` then creates the `v<version>`
 tag and the GitHub release, and builds, pushes and cosign-signs both images
 (`assailai/ares-agent` and `assailai/ares-updater`) as `<version>`, `<major>.<minor>` and
-`<major>`. `tests/test_bootstrap.py` fails if any of those pins disagrees with
-`agent/__version__.py`, which is what catches a half-moved release before it ships.
+`<major>`. The tests fail if any of those pins disagrees with `agent/__version__.py`, which is what catches a half-moved release before it ships.
 
-Two things worth knowing:
+Worth knowing:
 
 - **Don't push the `v<version>` tag by hand.** Nothing stops you — the ruleset on `v*` refuses
   updates and deletions, not creation — but `auto-tag.yml` now judges the commit such a tag names,
@@ -801,6 +982,10 @@ Two things worth knowing:
   died post-tag and the repair is gone — publish those images by hand. Widening it would let an
   ordinary re-run republish a release that already has images, under a semver tag whose whole
   promise is one set of bytes, which is the worse of the two.
+- **CI does not run anything on Google Cloud Run.** If `updater/cloudrun.py` changed, or how the
+  agent starts, keeps its state or finds its networks, run `scripts/e2e_cloudrun.sh` against a
+  scratch project first (`ONLY=agent` for the agent's half, which runs the agent you have checked
+  out). Nothing else in a release needs it.
 - **A release that changes `updater/` rolls out with the agent** on installs at 3.14.0 or later,
   since the updater updates itself. Installs older than that have to recreate it once: see
   [Auto-update](#auto-update-the-companion-updater).

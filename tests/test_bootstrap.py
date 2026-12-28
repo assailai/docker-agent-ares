@@ -895,6 +895,7 @@ _STARTING_SECTIONS = {
     "### Option B: Docker Compose": "docker compose up -d",
     "### Option C: Bootstrap script": None,
     "### Option D: Kubernetes": "kubectl apply -f ares-agent.yaml",
+    "### Option E: Google Cloud Run": "gcloud run worker-pools deploy ares-agent",
     "## Upgrading": "docker rm -f ares-agent",
 }
 
@@ -902,8 +903,8 @@ _STARTING_SECTIONS = {
 def test_every_section_that_starts_a_container_is_covered_here() -> None:
     """The list above is hand written, so this is what stops it going quietly out of date.
 
-    An Option E that nobody adds to it would otherwise be exactly the gap this whole group of
-    tests exists to close: a documented way in with no verification, sitting beside four that
+    An Option F that nobody adds to it would otherwise be exactly the gap this whole group of
+    tests exists to close: a documented way in with no verification, sitting beside five that
     have it.
     """
     # given every install heading the README offers, plus the upgrade
@@ -936,7 +937,7 @@ def test_the_bootstrap_option_goes_through_the_script_that_verifies() -> None:
         for option, command in _STARTING_SECTIONS.items()
         if command is not None
     ],
-    ids=["docker-run", "compose", "kubernetes", "upgrade"],
+    ids=["docker-run", "compose", "kubernetes", "cloud-run", "upgrade"],
 )
 def test_the_documented_install_verifies_before_it_starts_anything(
     option: str, apply_command: str
