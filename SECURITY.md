@@ -95,9 +95,11 @@ The Ares Agent implements multiple layers of security:
   cache; nothing they produce is pushed or signed. The other half of the same property is that
   every job on a `main` ref installs from a hash-checked lock, so nothing new runs beside the
   signing job without a reviewed commit
-- The image that is signed is the image that passed the vulnerability gate. The scan build on a
-  release is a cold build from the commit, and the push build reuses that builder's own layers
-  rather than resolving the Dockerfile's packages a second time
+- The image that is signed is the image that passed the vulnerability gate, on every platform it
+  is published for. Each platform is built and scanned on its own, since `apk` resolves packages
+  separately per architecture. On a release the first scan build is cold, and every build after
+  it, the push build included, reuses that builder's own layers rather than resolving the
+  Dockerfile's packages a second time
 - A ruleset refuses updates and deletions of `v*` tags, so a release tag names one commit
   permanently once it exists. Creation is not restricted at the ref, and cannot be: GitHub will
   not accept the Actions app as a bypass actor, so the rule would stop the release workflow
