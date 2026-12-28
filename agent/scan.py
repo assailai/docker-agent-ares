@@ -129,6 +129,10 @@ _COMMON_SERVICES = {
 ProgressCallback = Callable[[int], Awaitable[None]]
 HostsCallback = Callable[[list[dict]], Awaitable[None]]
 IdentityCallback = Callable[[list[dict]], Awaitable[None]]
+# told the classification of every connect the sweep makes, as ``(ip, port, state)`` with the state
+# ``_connect`` returned. Synchronous on purpose: it runs once per probe, inside the sweep's hot loop,
+# so it must only record (see agent.network_survey, which builds its open/closed lists from it).
+ProbeCallback = Callable[[str, int, str], None]
 
 # identity probing (phase 3) runs far narrower than the connect sweep: these are handshakes and
 # request/response round trips, not one-packet connects, so the sweep's thousands-wide concurrency
@@ -153,6 +157,22 @@ def naming_allowance(budget_seconds: float | None) -> float | None:
 
 class TaskConfigError(ValueError):
     """A scan task's tool_config asks for something this agent will not do."""
+
+
+@dataclass(slots=True)
+class SweepStats:
+    """What one sweep actually covered, for a caller that needs more than the hits.
+
+    The return value of :func:`scan_cidr` stays the open ports alone (it is what the discovery
+    scan reports), so a caller that has to say how much of the range was looked at passes one of
+    these in and reads it afterwards.
+    """
+
+    #: addresses probed. Excluded addresses are not counted, and neither are the addresses of the
+    #: chunks a spent budget never reached.
+    addresses: int = 0
+    #: the budget ran out before every chunk was swept
+    stopped_early: bool = False
 
 
 def validate_ports(ports: object) -> list[int]:
@@ -298,6 +318,23 @@ def _chunk_hosts(net: ipaddress.IPv4Network) -> list[str]:
     return hosts
 
 
+def _without_excluded(
+    hosts: list[str],
+    *,
+    chunk: ipaddress.IPv4Network,
+    exclude: Sequence[ipaddress.IPv4Network],
+) -> list[str]:
+    """``hosts`` minus every address inside ``exclude``, order kept.
+
+    Only the exclusions that touch this chunk are consulted, so a long exclusion list costs a
+    chunk it does not overlap nothing per address.
+    """
+    near = [net for net in exclude if net.version == 4 and net.overlaps(chunk)]
+    if not near:
+        return hosts
+    return [h for h in hosts if not any(ipaddress.IPv4Address(h) in net for net in near)]
+
+
 def _plan_chunks(
     cidr: str, *, chunk_prefix: int, max_hosts: int
 ) -> tuple[list[ipaddress.IPv4Network], int]:
@@ -366,6 +403,10 @@ class _Scan:
     # hosts that accepted implausibly many ports, and how many each accepted.
     wholesale: dict[str, int] = field(default_factory=dict)
     max_hits: int = MAX_HITS
+    # told every probe's classification (see ProbeCallback); None for the discovery scan.
+    on_probe: ProbeCallback | None = None
+    # sweep every address with the full port list instead of only the ones phase 1 found alive.
+    skip_liveness: bool = False
 
     @property
     def _sweep_ceiling(self) -> int:
@@ -378,7 +419,10 @@ class _Scan:
 
     async def _bounded(self, ip: str, port: int, timeout: float) -> str:
         async with self.semaphore:
-            return await _connect(ip, port, timeout)
+            state = await _connect(ip, port, timeout)
+        if self.on_probe is not None:
+            self.on_probe(ip, port, state)
+        return state
 
     def _keep(self, hits: list[dict]) -> list[dict]:
         """``hits`` up to the per-task ceiling, counting whatever had to be dropped."""
@@ -512,9 +556,15 @@ class _Scan:
         return None if evidence.is_empty() else evidence.as_payload()
 
     async def run_chunk(self, hosts: list[str]) -> list[dict]:
-        results = await asyncio.gather(*(self._discover(ip) for ip in hosts))
-        hits = [hit for _, _, open_hits in results for hit in open_hits]
-        live = [ip for ip, alive, _ in results if alive]
+        if self.skip_liveness:
+            # no phase 1: every address is swept with the whole list, which finds a host that
+            # drops the liveness ports and still serves one of the others.
+            hits: list[dict] = []
+            live = list(hosts)
+        else:
+            results = await asyncio.gather(*(self._discover(ip) for ip in hosts))
+            hits = [hit for _, _, open_hits in results for hit in open_hits]
+            live = [ip for ip, alive, _ in results if alive]
         if live:
             hits.extend(await self._sweep_live(live))
         if hits and self.on_hosts is not None:
@@ -596,6 +646,10 @@ async def scan_cidr(
     on_hosts: HostsCallback | None = None,
     on_identity: IdentityCallback | None = None,
     identity: IdentityProbe | None = None,
+    exclude: Sequence[ipaddress.IPv4Network] = (),
+    skip_liveness: bool = False,
+    on_probe: ProbeCallback | None = None,
+    stats: SweepStats | None = None,
 ) -> list[dict]:
     """Return discovered ``{ip, port, service, protocol, evidence}`` for open ports in ``cidr``.
 
@@ -608,13 +662,20 @@ async def scan_cidr(
     ``on_identity(batch)``. It runs once, after the whole range has been swept, so its cost tracks
     the number of live hosts rather than the number of chunks; it is bounded separately from the
     sweep in both concurrency and time, so naming can degrade without the scan degrading with it.
+
+    The last four arguments exist for the Network Assessment survey (agent.network_survey) and
+    leave the result alone: ``exclude`` names addresses that are never dialled, ``skip_liveness``
+    sweeps every address with the whole port list instead of phase 1's survivors, ``on_probe`` is
+    told the classification of every connect (closed and timed-out ports included, which the
+    result never carries), and ``stats`` is filled in with how much of the range was covered.
     """
     # validated here as well as in the caller, so a direct call cannot skip the ceiling. None and
     # an empty list both mean the defaults (validate_ports handles both), so there is one rule for
     # "no ports given" rather than two that could drift.
     port_list = validate_ports(list(ports) if ports is not None else None)
     timeout = clamp_connect_timeout(timeout)
-    disc_list = list(discovery_ports)
+    # without phase 1 nothing is a discovery port: every requested port goes to the sweep.
+    disc_list = [] if skip_liveness else list(discovery_ports)
     disc_set = set(disc_list)
     chunks, total_hosts = _plan_chunks(cidr, chunk_prefix=chunk_prefix, max_hosts=max_hosts)
     started = time.monotonic()
@@ -642,6 +703,8 @@ async def scan_cidr(
         ),
         identity_allowance=naming_allowance(budget_seconds) if identity is not None else None,
         max_hits=MAX_HITS,
+        on_probe=on_probe,
+        skip_liveness=skip_liveness,
     )
 
     discovered: list[dict] = []
@@ -654,8 +717,19 @@ async def scan_cidr(
                 len(chunks),
                 cidr,
             )
+            if stats is not None:
+                stats.stopped_early = True
             break
-        discovered.extend(await scan.run_chunk(_chunk_hosts(chunk)))
+        hosts = _chunk_hosts(chunk)
+        if exclude:
+            kept = _without_excluded(hosts, chunk=chunk, exclude=exclude)
+            # an excluded address is finished the moment it is skipped, or the bar never gets there
+            scan.done += len(hosts) - len(kept)
+            hosts = kept
+        if stats is not None:
+            stats.addresses += len(hosts)
+        if hosts:
+            discovered.extend(await scan.run_chunk(hosts))
 
     # the sweep is done and every port hit has been reported; now go back and name what is live.
     await scan.identify_all()
