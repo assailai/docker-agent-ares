@@ -8,7 +8,10 @@ Two kinds of destination are authorized, and the agent is the one that decides:
 
 * an **IP literal** must fall inside the agent's own registered networks, exactly as it
   always has, so a discovered host can only be reached inside the ranges this agent was
-  registered for;
+  registered for. Two exact widenings exist beside that: an address an operator put in this
+  agent's scope, and an address inside a range a running Network Assessment names (the
+  heartbeat's ``scoped_networks``, ARES-2634), which this agent accepts only in private IPv4 space
+  and under ARES_NETWORKS when that is set;
 * a **hostname** is resolved *here*, on the agent's resolver (that is the whole point: the
   name may only exist on the customer's internal DNS, and split-horizon DNS would give ares
   the wrong answer). The dial then goes to the address we checked, never back through the
@@ -30,6 +33,12 @@ it carries no such intent and the address it resolves to has to earn the dial by
 publicly routable. Otherwise an approved login domain becomes a route into a private
 segment this agent never registered for.
 
+Every OPEN_ERR reason starts with a machine code (``"refused: ..."``, see
+:class:`TunnelDialError`), so ares can hand the harness a SOCKS reply that tells a closed port from
+a filtered one. ares reads only what comes before the first colon and treats anything it does not
+know as ``error``, so an older ares reading the full text and a newer one reading an older agent's
+free text both keep working.
+
 The frame format mirrors ``ares/infra/net/tunnel.py`` byte for byte; the two repos must
 change it together.
 """
@@ -45,12 +54,12 @@ import struct
 import time
 from collections import Counter
 from collections.abc import Iterable
-from enum import Enum
+from enum import Enum, StrEnum
 
 import websockets
 
 from agent import dial_guard
-from agent.dial_guard import Forbidden, Refused, summarize_addresses
+from agent.dial_guard import ConnectFailure, Forbidden, Refused, Unresolved, summarize_addresses
 from agent.hostpins import HostPins
 
 logger = logging.getLogger("ares.agent.tunnel")
@@ -112,6 +121,52 @@ _ROLLUP_INTERVAL = 60.0  # seconds between rollups of the repeats that were not 
 # what the browser dials, so a page referencing a thousand third parties would otherwise still cost a
 # thousand WARNING lines.
 _HOSTS_REPORTED_MAX = 50
+
+
+class TunnelDialError(StrEnum):
+    """Why an OPEN failed, as the code that prefixes its OPEN_ERR reason (3.20.0, ARES-2634).
+
+    Mirrors ``TunnelDialError`` in ares' ``ares/domain/network_assessment.py``. ares maps the code
+    to the SOCKS5 reply the harness sees, which is how a connect scan through the tunnel tells a
+    closed port (``refused``) from a filtered one (``timeout``). The dial outcomes share their
+    values with :class:`agent.dial_guard.ConnectFailure`.
+    """
+
+    REFUSED = "refused"
+    TIMEOUT = "timeout"
+    NET_UNREACHABLE = "net_unreachable"
+    HOST_UNREACHABLE = "host_unreachable"
+    DENIED = "denied"  # this agent's own scope rule refused the destination
+    DNS_FAILURE = "dns_failure"
+    ERROR = "error"
+
+
+# When several addresses were tried and each failed differently, the code reported is the one that
+# says the most about the destination: an RST proves a host answered, an ICMP host-unreachable
+# proves the network is there, net-unreachable proves a router answered, and silence proves
+# nothing. A refusal by this agent's own guard is about the agent, not the path, so it only wins
+# over an error.
+_DIAL_ERROR_PRECEDENCE: tuple[TunnelDialError, ...] = (
+    TunnelDialError.REFUSED,
+    TunnelDialError.HOST_UNREACHABLE,
+    TunnelDialError.NET_UNREACHABLE,
+    TunnelDialError.TIMEOUT,
+    TunnelDialError.DENIED,
+    TunnelDialError.ERROR,
+)
+
+
+def most_informative(codes: Iterable[TunnelDialError]) -> TunnelDialError:
+    """The code that says the most about a destination, from every address tried (see above)."""
+    seen = set(codes)
+    for code in _DIAL_ERROR_PRECEDENCE:
+        if code in seen:
+            return code
+    return TunnelDialError.ERROR
+
+
+def _dial_error(failure: ConnectFailure) -> TunnelDialError:
+    return TunnelDialError(failure.value)
 
 
 def _encode(opcode: int, stream_id: int, payload: bytes = b"") -> bytes:
@@ -386,6 +441,7 @@ class TunnelClient:
         *,
         scoped_hosts: set[str] | None = None,
         llm_hosts: set[tuple[str, int]] | None = None,
+        scoped_networks: list[ipaddress.IPv4Network] | None = None,
         ssl_context: ssl.SSLContext | None,
         pins: HostPins | None = None,
         networks_are_ceiling: bool = False,
@@ -405,6 +461,10 @@ class TunnelClient:
         # exact local-model endpoints (host, port) ares pushed for live hunts, shared and
         # mutated in place like the sets above (ARES-2424).
         self._llm_hosts = llm_hosts if llm_hosts is not None else set()
+        # the ranges of the Network Assessments running through this agent (ARES-2634), already
+        # held to dial_guard.segment_refusal by the manager. Shared and replaced in place like the
+        # sets above, so a run starting or ending reaches a live tunnel on the next beat.
+        self._scoped_networks = scoped_networks if scoped_networks is not None else []
         self._pins = pins if pins is not None else HostPins()
         self._writers: dict[int, asyncio.StreamWriter] = {}
         # One in-flight OPEN per stream id, so a slow dial no longer blocks the frames behind it:
@@ -419,6 +479,17 @@ class TunnelClient:
         except ValueError:
             return False  # fail closed: an address we cannot parse is never "inside"
         return any(ip in net for net in self._allowed)
+
+    def _in_scoped_networks(self, address: str) -> bool:
+        """Whether an IP literal lies in a range a running Network Assessment names.
+
+        Literals only, by construction: a name never reaches this, so a scoped range widens which
+        ADDRESSES may be dialled and never which names may resolve there.
+        """
+        parsed = dial_guard.canonical_address(address)
+        if not isinstance(parsed, ipaddress.IPv4Address):
+            return False
+        return any(parsed in net for net in self._scoped_networks)
 
     def _in_operator_scope(self, host: str) -> bool:
         """Whether an operator put this exact destination in the agent's scope in the dashboard.
@@ -464,11 +535,19 @@ class TunnelClient:
             if dial_guard.needs_local_evidence(value) and not self._in_allowed_networks(value)
         ]
 
-    def _locally_refused(self, host: str, addresses: list[str]) -> None:
+    def _locally_refused(
+        self, host: str, addresses: list[str], *, assessed_range: bool = False
+    ) -> None:
         """Raise :class:`Refused` when this agent's own configuration forbids these addresses.
 
         Runs on every approval route, before any of them can admit an address: both rules are
         statements by this box, and nothing ares pushes outranks either.
+
+        ``assessed_range`` is set for an IP literal inside a running Network Assessment's range,
+        and it waives the evidence rule alone. Those ranges were already held to private IPv4 and
+        ARES_NETWORKS when the heartbeat delivered them, the same rule the survey's reach test
+        dials them under, and the known CGNAT metadata endpoint stays refused by the dial guard.
+        The ceiling below still applies.
         """
         if outside := self._outside_operator_ceiling(addresses):
             raise Refused(
@@ -476,6 +555,8 @@ class TunnelClient:
                 f"agent is pinned to ({', '.join(str(net) for net in self._allowed)}); "
                 "ARES_NETWORKS is a ceiling, so nothing pushed from ares reaches past it"
             )
+        if assessed_range:
+            return
         if unevidenced := self._unevidenced(addresses):
             raise Refused(
                 f"{host} resolves to {summarize_addresses(unevidenced)}, which is unique-local or "
@@ -551,6 +632,12 @@ class TunnelClient:
         dial it, which reads as a machine that exists and cannot be assessed. It widens by exact
         address only (see :meth:`_in_operator_scope`), so it can never open a network.
 
+        A third clause admits a literal inside a range a running Network Assessment names
+        (:meth:`_in_scoped_networks`). That one does open a network, which is why the manager only
+        keeps a range :func:`agent.dial_guard.segment_refusal` accepts: private IPv4, inside
+        ARES_NETWORKS when that is set. It replaces itself on every beat and empties when no
+        assessment is running, so it lasts exactly as long as the runs that named it.
+
         A hostname is resolved here, ONCE, and the guard drops every address it forbids before the
         authority for dialling the name is weighed against what is left. Strongest first:
 
@@ -594,12 +681,18 @@ class TunnelClient:
                 forbidden = None
             if forbidden is not None:
                 raise Refused(dial_guard.literal_refusal(host, forbidden))
-            if not self._in_allowed_networks(host) and not self._in_operator_scope(host):
+            assessed_range = self._in_scoped_networks(host)
+            if (
+                not self._in_allowed_networks(host)
+                and not self._in_operator_scope(host)
+                and not assessed_range
+            ):
                 raise Refused(
-                    f"{host} is outside this agent's registered networks and is not in its scope"
+                    f"{host} is outside this agent's registered networks, is not in its scope, "
+                    "and is not in a range a running network assessment names"
                 )
             canonical = str(dial_guard.canonical_address(host))
-            self._locally_refused(host, [canonical])
+            self._locally_refused(host, [canonical], assessed_range=assessed_range)
             return [canonical]
         vetted = dial_guard.vet(host, await self._resolve(host, port))
         addresses = self._authorize_resolved(host, list(vetted.addresses))
@@ -710,25 +803,39 @@ class TunnelClient:
         bare "timed out" for what was really a refusal, a dead address or a resolver failure. The
         reason rides the OPEN_ERR payload so ares can log WHY (``ares/infra/net/tunnel.py`` decodes
         it); an older ares ignores the extra bytes, so this stays wire-compatible.
+
+        The reason opens with a :class:`TunnelDialError` code: a name that did not resolve is
+        ``dns_failure``, a destination this agent's own rules refuse is ``denied``, and a dial that
+        failed carries what the socket said (see :meth:`_dial_and_relay`).
         """
         try:
             target = json.loads(payload)
             host, port = str(target["host"]), int(target["port"])
         except (ValueError, KeyError, TypeError) as exc:
             logger.warning("ignoring malformed OPEN frame: %s", exc)
-            await self._fail_open(stream_id, f"malformed OPEN frame: {exc}")
+            await self._fail_open(
+                stream_id, f"malformed OPEN frame: {exc}", code=TunnelDialError.ERROR
+            )
             return
         try:
             addresses = await self._approved_addresses(host, port)
+        except Unresolved as exc:
+            self._refusals.record(host, str(exc))
+            await self._fail_open(stream_id, str(exc), code=TunnelDialError.DNS_FAILURE)
+            return
         except Refused as exc:
             self._refusals.record(host, str(exc))
-            await self._fail_open(stream_id, str(exc))
+            await self._fail_open(stream_id, str(exc), code=TunnelDialError.DENIED)
             return
         except asyncio.CancelledError:
             raise
         except Exception as exc:  # noqa: BLE001 - resolution must never escape without a reply
             logger.warning("tunnel could not resolve %s: %s", host, exc)
-            await self._fail_open(stream_id, f"{host} could not be resolved on this agent: {exc}")
+            await self._fail_open(
+                stream_id,
+                f"{host} could not be resolved on this agent: {exc}",
+                code=TunnelDialError.ERROR,
+            )
             return
         await self._dial_and_relay(
             stream_id=stream_id,
@@ -751,13 +858,19 @@ class TunnelClient:
 
         Every connect goes through :func:`agent.dial_guard.open_vetted`, which takes an IP literal
         only and re-checks it, so the address dialled is always one the guard has judged.
+
+        Each failed address contributes the code its failure says (refused, timeout, net or host
+        unreachable), and the OPEN_ERR carries the most informative of them
+        (:func:`most_informative`).
         """
         deadline = time.monotonic() + _DIAL_BUDGET
         failures: list[str] = []
+        codes: list[TunnelDialError] = []
         for address in addresses:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 failures.append(f"{address}: out of connect budget")
+                codes.append(TunnelDialError.TIMEOUT)
                 break
             try:
                 reader, writer = await dial_guard.open_vetted(
@@ -773,11 +886,13 @@ class TunnelClient:
                 # so a future caller that skips it is refused at the socket rather than dialled.
                 logger.warning("tunnel refused to dial %s:%d for %s: %s", address, port, host, exc)
                 failures.append(f"{address}: {exc}")
+                codes.append(TunnelDialError.DENIED)
                 continue
             except (OSError, asyncio.TimeoutError) as exc:
                 reason = str(exc) or type(exc).__name__
                 logger.info("tunnel dial to %s:%d failed: %s", address, port, reason)
                 failures.append(f"{address}: {reason}")
+                codes.append(_dial_error(dial_guard.connect_failure(exc)))
                 continue
             if address != host:
                 logger.info("tunnel dialed %s:%d for %s", address, port, host)
@@ -786,11 +901,17 @@ class TunnelClient:
             asyncio.create_task(self._relay_to_ares(stream_id, reader))
             return
         summary = "; ".join(failures) or "no address resolved"
-        await self._fail_open(stream_id, f"could not connect to {host}:{port} ({summary})")
+        code = most_informative(codes) if codes else TunnelDialError.DNS_FAILURE
+        await self._fail_open(
+            stream_id, f"could not connect to {host}:{port} ({summary})", code=code
+        )
 
-    async def _fail_open(self, stream_id: int, reason: str) -> None:
-        """Send one OPEN_ERR carrying ``reason`` (bounded, UTF-8) back to ares."""
-        payload = reason[:_MAX_ERR_REASON].encode("utf-8", "replace")
+    async def _fail_open(self, stream_id: int, reason: str, *, code: TunnelDialError) -> None:
+        """Send one OPEN_ERR carrying ``"<code>: <reason>"`` (bounded, UTF-8) back to ares.
+
+        The code leads so the bound can never cut it off: a long reason loses its tail instead.
+        """
+        payload = f"{code.value}: {reason}"[:_MAX_ERR_REASON].encode("utf-8", "replace")
         await self._send(_encode(_OPEN_ERR, stream_id, payload))
 
     async def _relay_to_ares(self, stream_id: int, reader: asyncio.StreamReader) -> None:
@@ -847,6 +968,10 @@ class TunnelManager:
         # _allowed_hosts because they authorize differently: this set is matched exactly and holds
         # across runs, that one understands wildcards and lasts as long as a hunt does.
         self._scoped_hosts: set[str] = set()
+        # the ranges of running Network Assessments (ARES-2634), and the ones this agent refused
+        # from the last beat with why, kept so each change is logged once rather than every beat.
+        self._scoped_networks: list[ipaddress.IPv4Network] = []
+        self._refused_scoped_networks: dict[str, str] = {}
         self._ssl_context = ssl_context
         self._pins = pins if pins is not None else HostPins()
         self._task: asyncio.Task[None] | None = None
@@ -883,7 +1008,9 @@ class TunnelManager:
         allowed_hosts: Iterable[str] = (),
         scoped_hosts: Iterable[str] = (),
         llm_hosts: Iterable[str] = (),
+        scoped_networks: Iterable[str] = (),
     ) -> None:
+        self._sync_scoped_networks(scoped_networks)
         scoped = {normalize_host(h) for h in scoped_hosts if h and h.strip()}
         if scoped != self._scoped_hosts:
             logger.info("tunnel scoped hosts: %s", ", ".join(sorted(scoped)) or "none")
@@ -917,6 +1044,58 @@ class TunnelManager:
                 self._task = asyncio.create_task(self._supervise())
         elif running:
             self._schedule_idle_stop()
+
+    def _ceiling(self) -> list[ipaddress.IPv4Network | ipaddress.IPv6Network] | None:
+        """ARES_NETWORKS as dial_guard.segment_refusal wants it: None when the networks are this
+        agent's own detection, and the parsed pin otherwise (empty when none of it parses)."""
+        if not self._networks_are_ceiling:
+            return None
+        parsed: list[ipaddress.IPv4Network | ipaddress.IPv6Network] = []
+        for value in self._allowed_networks:
+            try:
+                parsed.append(ipaddress.ip_network(value, strict=False))
+            except ValueError:
+                continue
+        return parsed
+
+    def _sync_scoped_networks(self, values: Iterable[str]) -> None:
+        """Replace the assessed ranges with the ones this beat named, keeping only what this agent
+        accepts (:func:`agent.dial_guard.segment_refusal`).
+
+        Replaced, never accumulated: a beat that names nothing (no Network Assessment running, or a
+        control plane too old to send the field) empties the set, so a range is dialable for as
+        long as a run names it and not a beat longer. Anything that does not parse is dropped, so a
+        bad field can only narrow what the tunnel dials.
+        """
+        ceiling = self._ceiling()
+        kept: list[ipaddress.IPv4Network] = []
+        refused: dict[str, str] = {}
+        for raw in values:
+            text = raw.strip() if isinstance(raw, str) else ""
+            if not text:
+                continue
+            try:
+                network = ipaddress.ip_network(text, strict=False)
+            except ValueError:
+                refused[text] = "not a CIDR"
+                continue
+            reason = dial_guard.segment_refusal(network, ceiling=ceiling)
+            if reason is not None:
+                refused[text] = reason
+            elif isinstance(network, ipaddress.IPv4Network) and network not in kept:
+                kept.append(network)
+        if kept != self._scoped_networks:
+            logger.info(
+                "tunnel network assessment ranges: %s",
+                ", ".join(str(net) for net in kept) or "none",
+            )
+        if refused and refused != self._refused_scoped_networks:
+            logger.warning(
+                "not dialling network assessment range(s) this agent refuses: %s",
+                "; ".join(f"{value} ({why})" for value, why in refused.items()),
+            )
+        self._refused_scoped_networks = refused
+        self._scoped_networks[:] = kept
 
     def _schedule_idle_stop(self) -> None:
         """Close the tunnel after the idle grace, unless a hunt needs it again first (ARES-2424)."""
@@ -961,6 +1140,7 @@ class TunnelManager:
                     networks_are_ceiling=self._networks_are_ceiling,
                     scoped_hosts=self._scoped_hosts,
                     llm_hosts=self._llm_hosts,
+                    scoped_networks=self._scoped_networks,
                     ssl_context=self._ssl_context,
                     pins=self._pins,
                 ).run()

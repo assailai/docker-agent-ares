@@ -497,6 +497,10 @@ async def _heartbeat_loop(state: AgentState, tunnel: TunnelManager) -> None:
                 scoped_hosts=_allowed_hosts(resp.get("scoped_hosts")),
                 # local BYOM model endpoints (host:port) for live hunts on this agent (ARES-2424)
                 llm_hosts=_allowed_hosts(resp.get("llm_hosts")),
+                # the assessed and must-not-reach ranges of running Network Assessments
+                # (ARES-2634). Replaced on every beat and emptied by a beat without it; the tunnel
+                # keeps only private IPv4 ranges under ARES_NETWORKS (dial_guard.segment_refusal).
+                scoped_networks=_allowed_hosts(resp.get("scoped_networks")),
             )
             _apply_operational_mode(resp.get("operational_mode"))
             if resp.get("restart_requested"):

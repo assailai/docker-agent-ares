@@ -1577,3 +1577,27 @@ def test_the_agent_reports_that_it_honours_a_pause() -> None:
     # given this build, then it reports `pause`: the control plane picks the drawer's wording from
     # it, because an agent without it first finishes every scan task it already claimed.
     assert "pause" in main.control_plane.CAPABILITIES
+
+
+# --- the ranges of running Network Assessments reach the tunnel on every beat (ARES-2634) -------
+
+
+@pytest.mark.usefixtures("_instant_loop")
+async def test_each_beat_hands_the_tunnel_the_assessed_ranges_it_named(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # given three beats: one naming two ranges, one naming a different one, one without the field
+    beats: list[object] = [
+        {"scoped_networks": ["10.20.0.0/16", "192.168.7.0/24"]},
+        {"scoped_networks": ["10.30.0.0/16", 42]},
+        {},
+    ]
+    monkeypatch.setattr(main.control_plane, "heartbeat", _scripted_heartbeat(beats))
+    tunnel = Mock()
+
+    with pytest.raises(asyncio.CancelledError):
+        await main._heartbeat_loop(AgentState(agent_id="agent-1", agent_token="tok"), tunnel)
+
+    # then each beat replaces the set (malformed entries dropped), and the last one clears it
+    pushed = [call.kwargs["scoped_networks"] for call in tunnel.sync.call_args_list]
+    assert pushed == [["10.20.0.0/16", "192.168.7.0/24"], ["10.30.0.0/16"], []]
