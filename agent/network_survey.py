@@ -652,10 +652,12 @@ async def run_survey(
             controllers, error = [], "the domain controller lookup did not finish in time"
         result.domain_controllers = controllers
         result.dns_error = error
+        # one controller is named by both SRV records (LDAP and Kerberos), so count names
         logger.info(
-            "Survey found %d domain controller(s) for %s%s",
-            len(controllers),
+            "Survey found %d domain controller(s) for %s in %d SRV answer(s)%s",
+            len({c.name.lower() for c in controllers}),
             request.domain,
+            len(controllers),
             f" ({error})" if error else "",
         )
     bar.at(_BAND_DNS, 1.0)

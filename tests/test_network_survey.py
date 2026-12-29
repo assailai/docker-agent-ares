@@ -572,6 +572,33 @@ async def test_a_failed_controller_lookup_sets_dns_error_and_the_survey_carries_
     assert probed  # the sweep still ran
 
 
+async def test_a_controller_named_by_both_srv_records_is_counted_once(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The pr-2223 lab run logged "2 domain controller(s)" for its one DC: the LDAP and Kerberos
+    records both name it. The wire keeps both answers; the log counts controllers."""
+    monkeypatch.setattr(scan, "_connect", _topology({}, []))
+    resolver = _Resolver(
+        {
+            ("_ldap._tcp.dc._msdcs.lab.local.", "SRV"): [_srv("0 100 389 dc01.lab.local.")],
+            ("_kerberos._tcp.lab.local.", "SRV"): [_srv("0 100 88 dc01.lab.local.")],
+            ("dc01.lab.local.", "A"): [_a("10.5.0.2")],
+        }
+    )
+
+    with caplog.at_level("INFO", logger=network_survey.logger.name):
+        result = await run_survey(
+            NetworkSurveyRequest(cidrs=("10.5.0.0/30",), tcp_ports=(80,), domain="lab.local"),
+            authorize=_authorize_inside("10.0.0.0/8"),
+            reach_ceiling=None,
+            sweep=_QUIET,
+            resolver=resolver,
+        )
+
+    assert len(result.domain_controllers) == 2
+    assert "found 1 domain controller(s) for lab.local in 2 SRV answer(s)" in caplog.text
+
+
 async def test_progress_climbs_to_the_end_and_never_goes_back(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
