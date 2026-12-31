@@ -35,11 +35,18 @@ here, with three rules applied to every address a pushed name yields, however th
 A mixed answer is filtered rather than refused outright: the forbidden records are dropped and only
 the rest are tried. That is safe precisely because the dial goes to the vetted literals and to
 nothing else, and it keeps a legitimate name with one stray record working.
+
+Two smaller things live here because every dial path needs them the same way.
+:func:`connect_failure` reads what a failed connect said about the path (a refusal, silence, or an
+ICMP unreachable), which the tunnel reports to ares as a code and the reach test reports as an
+outcome. And :func:`segment_refusal` is the rule for a Network Assessment range (ARES-2634): private
+IPv4 only, under ARES_NETWORKS when that is set, whether or not this agent detected the range.
 """
 
 from __future__ import annotations
 
 import asyncio
+import errno
 import ipaddress
 import socket
 from collections.abc import Iterable, Sequence
@@ -56,6 +63,15 @@ ADDRESSES_NAMED = 3
 
 class Refused(Exception):
     """The destination is not authorized for this agent; the message is the log reason."""
+
+
+class Unresolved(Refused):
+    """A destination name this agent's resolver gave no usable answer for.
+
+    Still a :class:`Refused`, so every caller that refuses on one goes on refusing. It is split out
+    so the tunnel can tell ares "the name did not resolve here" apart from "this agent will not
+    dial it", which reach the operator as different answers.
+    """
 
 
 class Forbidden(StrEnum):
@@ -200,6 +216,32 @@ def forbidden_class(address: str) -> Forbidden | None:
     return _judge(parsed)
 
 
+# The IPv4 space _classify refuses, as networks, so a sweep can leave it out before it starts
+# rather than discover it one refused connect at a time. tests/test_dial_guard.py holds the two to
+# each other in both directions.
+_NEVER_DIALLED_V4: tuple[ipaddress.IPv4Network, ...] = (
+    _THIS_NETWORK,
+    ipaddress.IPv4Network("127.0.0.0/8"),  # loopback
+    ipaddress.IPv4Network("169.254.0.0/16"),  # link-local
+    ipaddress.IPv4Network("224.0.0.0/4"),  # multicast
+    ipaddress.IPv4Network(_LIMITED_BROADCAST),
+    *(net for net in _SPECIAL_PURPOSE if isinstance(net, ipaddress.IPv4Network)),
+    *(
+        ipaddress.IPv4Network(address)
+        for address in sorted(a for a in CLOUD_METADATA_ADDRESSES if a.version == 4)
+    ),
+)
+
+
+def never_dialled_within(network: ipaddress.IPv4Network) -> list[ipaddress.IPv4Network]:
+    """The parts of ``network`` this guard never dials, for a sweep to exclude up front.
+
+    The Network Assessment survey's sweep connects with :mod:`agent.scan`, which does not consult
+    this module per connect; this is how it still never dials 100.100.100.200 in a CGNAT range.
+    """
+    return [net for net in _NEVER_DIALLED_V4 if net.overlaps(network)]
+
+
 def needs_local_evidence(address: str) -> bool:
     """Whether ``address`` may only be dialled on this agent's own evidence of it.
 
@@ -267,7 +309,7 @@ def vet(host: str, addresses: Iterable[str]) -> Vetted:
         kept[str(parsed)] = None
     if not kept:
         if not dropped:
-            raise Refused(f"{host} resolved to no address on this agent")
+            raise Unresolved(f"{host} resolved to no address on this agent")
         raise Refused(
             f"{host} resolves only to {_labelled(dropped)}, which this agent never dials however "
             "the name was approved: no DNS answer can move a destination onto loopback, "
@@ -299,16 +341,16 @@ async def lookup(
         # str(TimeoutError()) is EMPTY, so interpolating the exception the way the OSError arm
         # does produced "... did not resolve on this agent: " and left the reader staring at a
         # sentence that stopped at the colon. Say what actually happened instead.
-        raise Refused(
+        raise Unresolved(
             f"{host} did not resolve on this agent within {timeout:.0f}s "
             "(the resolver did not answer; pin it in the host's /etc/hosts or "
             "ARES_HOST_ALIASES if it never will)"
         ) from exc
     except OSError as exc:
-        raise Refused(f"{host} did not resolve on this agent: {exc}") from exc
+        raise Unresolved(f"{host} did not resolve on this agent: {exc}") from exc
     addresses = list(dict.fromkeys(str(info[4][0]) for info in infos))
     if not addresses:
-        raise Refused(f"{host} resolved to no address on this agent")
+        raise Unresolved(f"{host} resolved to no address on this agent")
     return addresses
 
 
@@ -332,3 +374,93 @@ async def open_vetted(
     if parsed is None or reason is not None:
         raise Refused(literal_refusal(address, reason or Forbidden.UNPARSEABLE))
     return await asyncio.wait_for(asyncio.open_connection(str(parsed), port), timeout=timeout)
+
+
+# ── what a failed connect says about the path ────────────────────────────────────────────────
+
+
+class ConnectFailure(StrEnum):
+    """What one failed TCP connect said about the path, as the socket reported it. Never inferred.
+
+    The values are the tunnel's OPEN_ERR codes for a dial that failed (see
+    ``agent.tunnel.TunnelDialError``), so the two cannot drift apart.
+    """
+
+    REFUSED = "refused"  # an RST: something answered, nothing listens on the port
+    TIMEOUT = "timeout"  # nothing came back in time
+    NET_UNREACHABLE = "net_unreachable"  # no route to the network, here or from a router's ICMP
+    HOST_UNREACHABLE = "host_unreachable"  # the network is there, the host is not (ICMP or ARP)
+    ERROR = "error"  # anything else, which says nothing about the path
+
+
+_NET_UNREACHABLE_ERRNOS = frozenset({errno.ENETUNREACH, errno.ENETDOWN})
+_HOST_UNREACHABLE_ERRNOS = frozenset({errno.EHOSTUNREACH, errno.EHOSTDOWN})
+
+
+def connect_failure(exc: BaseException) -> ConnectFailure:
+    """Classify the exception a connect raised. Anything this cannot place is ``ERROR``.
+
+    ``asyncio.TimeoutError`` is the stdlib ``TimeoutError`` (3.11+), which a kernel-level
+    ``ETIMEDOUT`` raises too, so both forms of silence land on ``TIMEOUT``.
+    """
+    if isinstance(exc, ConnectionRefusedError):
+        return ConnectFailure.REFUSED
+    if isinstance(exc, TimeoutError):
+        return ConnectFailure.TIMEOUT
+    if isinstance(exc, OSError):
+        if exc.errno in _NET_UNREACHABLE_ERRNOS:
+            return ConnectFailure.NET_UNREACHABLE
+        if exc.errno in _HOST_UNREACHABLE_ERRNOS:
+            return ConnectFailure.HOST_UNREACHABLE
+        if exc.errno == errno.ECONNREFUSED:
+            return ConnectFailure.REFUSED
+        if exc.errno == errno.ETIMEDOUT:
+            return ConnectFailure.TIMEOUT
+    return ConnectFailure.ERROR
+
+
+# ── the ranges a Network Assessment may name (ARES-2634) ─────────────────────────────────────
+
+#: Private IPv4 space, which is all a Network Assessment range may lie in on this agent. Mirrors
+#: ``_ASSESSABLE_V4`` in ares' ``ares/domain/network_assessment.py``. A must-not-reach range sits
+#: outside the agent's own segment by design (that is what a segmentation test is), so this agent's
+#: detected networks cannot bound it; private space and ARES_NETWORKS do instead. CGNAT is here
+#: because enterprise WANs and cloud interconnects run on it; the metadata endpoint that lives in it
+#: (100.100.100.200) stays refused by :func:`forbidden_class` like every never-dial address.
+ASSESSMENT_SPACE_V4: tuple[ipaddress.IPv4Network, ...] = (
+    ipaddress.IPv4Network("10.0.0.0/8"),
+    ipaddress.IPv4Network("172.16.0.0/12"),
+    ipaddress.IPv4Network("192.168.0.0/16"),
+    ipaddress.IPv4Network("100.64.0.0/10"),
+)
+
+_Network = ipaddress.IPv4Network | ipaddress.IPv6Network
+
+
+def segment_refusal(network: _Network, *, ceiling: Sequence[_Network] | None) -> str | None:
+    """Why this agent will not dial into ``network`` for a Network Assessment, or None when it will.
+
+    ``ceiling`` is ARES_NETWORKS parsed: None when it is unset, and an EMPTY list when it is set but
+    nothing in it parses, which refuses everything rather than quietly lifting the ceiling (the same
+    rule ``agent.main._authorized_target`` holds scan tasks to). Containment, not overlap, for the
+    same reason that function gives. Individual never-dial addresses inside an accepted range are
+    still refused at the dial (see :func:`forbidden_class`).
+    """
+    if not isinstance(network, ipaddress.IPv4Network):
+        return f"{network} is an IPv6 range; this agent tests IPv4 ranges only"
+    if not any(network.subnet_of(space) for space in ASSESSMENT_SPACE_V4):
+        allowed = ", ".join(str(space) for space in ASSESSMENT_SPACE_V4)
+        return (
+            f"{network} is not private IPv4 space ({allowed}), which is the only space a Network "
+            "Assessment range may lie in on this agent"
+        )
+    if ceiling is None:
+        return None
+    if not ceiling:
+        return (
+            "ARES_NETWORKS is set but none of it parses as a CIDR, so this agent has no ceiling to "
+            "hold this range to"
+        )
+    if not any(net.version == 4 and network.subnet_of(net) for net in ceiling):
+        return f"{network} is not inside ARES_NETWORKS ({', '.join(str(n) for n in ceiling)})"
+    return None

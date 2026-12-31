@@ -245,8 +245,8 @@ export PROJECT=<project-id> REGION=<region> NETWORK=<vpc-name> SUBNET=<subnet-na
 export ARES_TOKEN=<your-registration-token>
 
 # verify both images, and write the digests cosign checked to .env
-curl -fsSLO https://raw.githubusercontent.com/assailai/docker-agent-ares/v3.19.0/scripts/verify-images.sh
-ARES_VERSION=3.19.0 bash verify-images.sh && . ./.env
+curl -fsSLO https://raw.githubusercontent.com/assailai/docker-agent-ares/v3.20.0/scripts/verify-images.sh
+ARES_VERSION=3.20.0 bash verify-images.sh && . ./.env
 
 gcloud config set project "$PROJECT"
 gcloud services enable run.googleapis.com compute.googleapis.com secretmanager.googleapis.com \
@@ -370,8 +370,8 @@ with version 7.4 or later of the `google` provider. First check the images, wher
 Podman. This prints the two digests to use:
 
 ```bash
-curl -fsSLO https://raw.githubusercontent.com/assailai/docker-agent-ares/v3.19.0/scripts/verify-images.sh
-ARES_VERSION=3.19.0 bash verify-images.sh && cat .env
+curl -fsSLO https://raw.githubusercontent.com/assailai/docker-agent-ares/v3.20.0/scripts/verify-images.sh
+ARES_VERSION=3.20.0 bash verify-images.sh && cat .env
 ```
 
 Then add this to your configuration and apply it:
@@ -383,7 +383,7 @@ variable "ares_token" {
 }
 
 module "ares_agent" {
-  source = "github.com/assailai/docker-agent-ares//deploy/cloudrun?ref=v3.19.0"
+  source = "github.com/assailai/docker-agent-ares//deploy/cloudrun?ref=v3.20.0"
 
   project       = "<project-id>"
   region        = "<region>"
@@ -581,6 +581,60 @@ redirect and never sends a credential, so it cannot trip an account lockout.
 Identification runs once per *live* host (never per open port), under its own concurrency limit,
 and inside a fixed share of the scan's overall time budget. If that share runs out, the remaining
 hosts are reported with their ports and without a name; the port results are never affected.
+
+### Network Assessment
+
+A Network Assessment is an internal network pentest launched in Ares, with every packet leaving
+from this agent. Before it starts, Ares sends the agent one **survey** task, which runs within the
+time budget the run sets (30 minutes for a balanced run, 60 for a thorough one) and reports raw
+results in four parts:
+
+1. **A TCP connect sweep** of the ranges you assessed. For every address that answered, the agent
+   reports the ports that accepted a connection, the ports that refused one, and a count of the
+   ports that stayed silent. An address that answered nothing is not reported.
+2. **Domain controllers**, when you gave the run a domain: the `_ldap._tcp.dc._msdcs.<domain>` and
+   `_kerberos._tcp.<domain>` SRV records and their addresses, asked of this host's own resolver.
+   Nothing is sent to the controllers themselves.
+3. **Names** for the hosts that answered: a PTR lookup on this host's resolver, and a NetBIOS
+   node-status query to hosts with port 137, 139 or 445 open. Both follow the `ARES_IDENTIFY_*`
+   switches in [Host identification](#host-identification).
+4. **Must-not-reach tests**: for each range and port you said this segment must NOT reach, one
+   connection attempt per address and port, never retried. With no hosts named, the agent tries
+   an even spread of addresses across the range; with hosts named, it tries those plus three
+   addresses you did not name, so a firewall that answers for every address shows up as one.
+
+**The agent reports what each socket said, and nothing more. Whether a must-not-reach pair was
+reached, blocked or could not be told is decided by Ares, not by the agent**, so the rules can
+improve without an agent release and the report always agrees with the run.
+
+Which ranges it will and will not touch:
+
+- **Assessed ranges** follow the same rule as every scan task: inside `ARES_NETWORKS` when that is
+  set, otherwise inside the networks the agent detected for itself. A range outside it is not
+  swept; the survey says why for that range and carries on with the rest.
+- **Must-not-reach ranges** usually lie outside this agent's own segment, since that is what they
+  test, so the detected networks do not bound them. They must be private IPv4 space instead
+  (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16` or `100.64.0.0/10`), and inside `ARES_NETWORKS`
+  when that is set. Anything else is not tested, and the survey says why.
+- **Never touched**: public addresses, IPv6 ranges (refused with a reason, the survey is IPv4
+  only), the addresses you excluded when you launched the run, and the addresses the agent never
+  dials anywhere (loopback, link-local, cloud metadata such as `100.100.100.200`, multicast,
+  broadcast).
+
+While the assessment runs, Ares names its ranges on the heartbeat so the tunnel can reach IP
+addresses inside them, held to the same rule as the must-not-reach ranges. The list is replaced on
+every heartbeat and closes when the run ends; it never widens what a hostname may resolve to. When
+the tunnel cannot open a connection it now tells Ares why (refused, timed out, no route, refused by
+this agent's own rules, or a failed lookup), so a scan through it can tell a closed port from a
+filtered one.
+
+The survey sends TCP connects, DNS queries to this host's resolver and NetBIOS node-status
+queries, and nothing else: no client name, no user agent, nothing that identifies the product. If
+the time budget runs out, the survey reports what it finished and says it was cut short.
+
+Agents older than 3.20.0 cannot run a survey, and Ares will not launch a Network Assessment on
+one. From 3.20.0 an agent also refuses any task type it does not recognise, rather than treating
+it as a scan.
 
 ### Volume
 

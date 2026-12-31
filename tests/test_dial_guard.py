@@ -15,6 +15,8 @@ lookup -> vet -> authorize -> connect path runs end to end.
 from __future__ import annotations
 
 import asyncio
+import errno
+import ipaddress
 import json
 import socket
 from pathlib import Path
@@ -612,3 +614,116 @@ def test_a_mixed_answer_keeps_the_real_host_and_drops_the_metadata_one() -> None
     vetted = vet("host.customer.example", ["fd20:ce::254", "10.1.2.3"])
     assert vetted.addresses == ("10.1.2.3",)
     assert vetted.dropped == (("fd20:ce::254", Forbidden.CLOUD_METADATA),)
+
+
+# ── a name that does not resolve is told apart from a refusal (ARES-2634) ────────────────────
+
+
+async def test_a_name_the_resolver_does_not_know_is_unresolved_and_still_refused(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _install(monkeypatch, _Resolver({}))
+    with pytest.raises(dial_guard.Unresolved) as caught:
+        await dial_guard.lookup("gone.internal", 443, timeout=1.0)
+    # every caller that refuses on Refused still refuses
+    assert isinstance(caught.value, Refused)
+
+
+def test_a_name_resolving_only_to_forbidden_space_is_refused_not_unresolved() -> None:
+    with pytest.raises(Refused) as caught:
+        vet("sso.attacker.example", ["127.0.0.1"])
+    assert not isinstance(caught.value, dial_guard.Unresolved)
+
+
+# ── what a failed connect said about the path ────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize(
+    ("exc", "failure"),
+    [
+        (ConnectionRefusedError(errno.ECONNREFUSED, "refused"), dial_guard.ConnectFailure.REFUSED),
+        (OSError(errno.ECONNREFUSED, "refused"), dial_guard.ConnectFailure.REFUSED),
+        (TimeoutError(), dial_guard.ConnectFailure.TIMEOUT),
+        (asyncio.TimeoutError(), dial_guard.ConnectFailure.TIMEOUT),
+        (OSError(errno.ETIMEDOUT, "timed out"), dial_guard.ConnectFailure.TIMEOUT),
+        (OSError(errno.ENETUNREACH, "net"), dial_guard.ConnectFailure.NET_UNREACHABLE),
+        (OSError(errno.ENETDOWN, "down"), dial_guard.ConnectFailure.NET_UNREACHABLE),
+        (OSError(errno.EHOSTUNREACH, "host"), dial_guard.ConnectFailure.HOST_UNREACHABLE),
+        (OSError(errno.EHOSTDOWN, "host down"), dial_guard.ConnectFailure.HOST_UNREACHABLE),
+        (OSError(errno.EADDRNOTAVAIL, "addr"), dial_guard.ConnectFailure.ERROR),
+        (ValueError("bad"), dial_guard.ConnectFailure.ERROR),
+    ],
+)
+def test_a_failed_connect_is_classified_by_what_the_socket_said(
+    exc: BaseException, failure: dial_guard.ConnectFailure
+) -> None:
+    assert dial_guard.connect_failure(exc) is failure
+
+
+# ── the ranges a Network Assessment may name ─────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize(
+    "cidr", ["10.20.0.0/16", "172.16.5.0/24", "192.168.1.7/32", "100.64.0.0/10", "10.0.0.0/8"]
+)
+def test_private_ipv4_ranges_are_assessable_outside_the_detected_networks(cidr: str) -> None:
+    assert dial_guard.segment_refusal(ipaddress.ip_network(cidr), ceiling=None) is None
+
+
+@pytest.mark.parametrize(
+    ("cidr", "phrase"),
+    [
+        ("203.0.113.0/24", "not private IPv4 space"),
+        ("0.0.0.0/0", "not private IPv4 space"),
+        ("127.0.0.0/8", "not private IPv4 space"),
+        ("169.254.0.0/16", "not private IPv4 space"),
+        ("172.32.0.0/16", "not private IPv4 space"),  # just outside 172.16.0.0/12
+        ("10.0.0.0/7", "not private IPv4 space"),  # a supernet of a private block
+        ("fd00::/8", "IPv4 ranges only"),
+    ],
+)
+def test_anything_else_is_refused_with_a_plain_reason(cidr: str, phrase: str) -> None:
+    reason = dial_guard.segment_refusal(ipaddress.ip_network(cidr), ceiling=None)
+    assert reason is not None and phrase in reason
+
+
+def test_ares_networks_is_a_ceiling_for_assessed_ranges_too() -> None:
+    ceiling = [ipaddress.ip_network("10.0.1.0/24")]
+    inside = dial_guard.segment_refusal(ipaddress.ip_network("10.0.1.128/25"), ceiling=ceiling)
+    supernet = dial_guard.segment_refusal(ipaddress.ip_network("10.0.0.0/16"), ceiling=ceiling)
+    elsewhere = dial_guard.segment_refusal(ipaddress.ip_network("192.168.0.0/24"), ceiling=ceiling)
+    assert inside is None
+    assert supernet is not None and "ARES_NETWORKS" in supernet
+    assert elsewhere is not None and "ARES_NETWORKS" in elsewhere
+
+
+def test_an_ares_networks_that_parses_to_nothing_refuses_everything() -> None:
+    reason = dial_guard.segment_refusal(ipaddress.ip_network("10.0.1.0/24"), ceiling=[])
+    assert reason is not None and "none of it parses" in reason
+
+
+# --- never_dialled_within: the sweep's up-front exclusion of the never-dial list (ARES-2634) ----
+
+
+def test_a_cgnat_range_carries_the_metadata_address_as_never_dialled() -> None:
+    parts = dial_guard.never_dialled_within(ipaddress.IPv4Network("100.64.0.0/10"))
+    assert ipaddress.IPv4Network("100.100.100.200/32") in parts
+    assert dial_guard.never_dialled_within(ipaddress.IPv4Network("10.0.0.0/8")) == []
+
+
+@pytest.mark.parametrize(
+    "address",
+    ["0.0.0.1", "127.0.0.1", "169.254.169.254", "169.254.1.1", "224.0.0.1", "239.255.255.250",
+     "240.0.0.1", "255.255.255.255", "192.0.0.192", "198.18.0.1", "100.100.100.200"],
+)  # fmt: skip
+def test_every_address_the_guard_refuses_is_inside_the_never_dialled_networks(address: str) -> None:
+    # the two must not drift: what _classify refuses, the sweep must already have left out
+    assert dial_guard.forbidden_class(address) is not None
+    parts = dial_guard.never_dialled_within(ipaddress.IPv4Network(f"{address}/32"))
+    assert parts, address
+
+
+def test_every_never_dialled_network_is_refused_by_the_guard_end_to_end() -> None:
+    for network in dial_guard._NEVER_DIALLED_V4:
+        for address in (network.network_address, network.broadcast_address):
+            assert dial_guard.forbidden_class(str(address)) is not None, (network, address)

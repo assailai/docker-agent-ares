@@ -35,6 +35,7 @@ import binascii
 import contextlib
 import logging
 import re
+import secrets
 import socket
 import ssl
 import struct
@@ -257,6 +258,10 @@ async def tls_certificate(ip: str, port: int, *, timeout: float) -> str | None:
     return base64.b64encode(der).decode("ascii")
 
 
+#: the client name the HTTP banner probe sends; generic on purpose (see `http_probe`)
+HTTP_PROBE_USER_AGENT = "Mozilla/5.0 (compatible)"
+
+
 async def http_probe(ip: str, port: int, *, timeout: float) -> ServiceEvidence | None:
     """One unauthenticated ``GET /`` against ``ip:port``, kept to what identifies the service.
 
@@ -271,8 +276,10 @@ async def http_probe(ip: str, port: int, *, timeout: float) -> ServiceEvidence |
         reader, writer = await asyncio.wait_for(
             asyncio.open_connection(ip, port, ssl=ctx), timeout=timeout
         )
+        # a neutral client name: nothing this agent sends to a customer's host may name the
+        # product, because the scanner must not fingerprint itself to what it assesses
         request = (
-            f"GET / HTTP/1.1\r\nHost: {ip}\r\nUser-Agent: Ares-Agent\r\n"
+            f"GET / HTTP/1.1\r\nHost: {ip}\r\nUser-Agent: {HTTP_PROBE_USER_AGENT}\r\n"
             "Accept: */*\r\nConnection: close\r\n\r\n"
         )
         writer.write(request.encode("ascii"))
@@ -323,12 +330,18 @@ def _parse_http(port: int, raw: bytes) -> ServiceEvidence | None:
     )
 
 
-def build_nbstat_query(transaction_id: int = 0x4152) -> bytes:
+def build_nbstat_query(transaction_id: int | None = None) -> bytes:
     """A NetBIOS node-status (NBSTAT) request for the wildcard name.
 
     The name is the single character ``*`` padded to 16 bytes and first-level encoded, which is
     NetBIOS's way of asking "whoever you are, list your names".
+
+    The transaction id is random unless one is given. It used to be a constant 0x4152, the bytes
+    "AR", which put the same two recognisable bytes on every query this agent sent to a customer
+    host; nothing reads the id back (the reply is matched by its socket), so any value works.
     """
+    if transaction_id is None:
+        transaction_id = secrets.randbelow(0x10000)
     header = struct.pack(">HHHHHH", transaction_id, 0x0000, 1, 0, 0, 0)
     padded = b"*" + b"\x00" * 15
     encoded = bytearray()

@@ -5,6 +5,8 @@ and OPEN-frame resilience (a bad or out-of-scope target is refused, never a cras
 from __future__ import annotations
 
 import asyncio
+import errno
+import ipaddress
 import json
 import socket
 import ssl
@@ -1011,3 +1013,217 @@ def test_an_incoming_message_has_a_ceiling_at_all() -> None:
     """
     assert tunnel._MAX_WS_MESSAGE is not None
     assert tunnel._MAX_WS_MESSAGE > tunnel._HEADER.size + tunnel._RELAY_CHUNK
+
+
+# --- OPEN_ERR machine codes (3.20.0, ARES-2634) -------------------------------------------------
+#
+# ares maps the code before the first colon to the SOCKS reply the harness sees, which is how a
+# connect scan through the tunnel tells a closed port from a filtered one. Anything else reads as
+# "error" there, so an older agent's free text and a newer agent's code both parse.
+
+
+def _open_err(ws: _RecordingWS) -> tuple[str, str]:
+    opcode, _stream, payload = _decode(ws.sent[0])
+    assert opcode == _OPEN_ERR
+    code, sep, reason = payload.decode("utf-8").partition(": ")
+    assert sep, f"OPEN_ERR carries no code: {payload!r}"
+    return code, reason
+
+
+def _failing_connect(errors: dict[str, BaseException]):
+    async def fake_open_connection(host: str, port: int):
+        raise errors[host]
+
+    return fake_open_connection
+
+
+def test_a_destination_this_agent_will_not_dial_is_denied() -> None:
+    client, ws = _client_with_ws()
+    asyncio.run(client._open(9, json.dumps({"host": "8.8.8.8", "port": 53}).encode()))
+    code, reason = _open_err(ws)
+    assert code == "denied"
+    assert "registered networks" in reason
+
+
+def test_a_name_that_does_not_resolve_is_a_dns_failure() -> None:
+    client, ws = _client_with_ws({"gone.internal"})
+
+    async def resolve(host: str, port: int) -> list[str]:
+        raise tunnel.Unresolved(f"{host} did not resolve on this agent: NXDOMAIN")
+
+    client._resolve = resolve  # type: ignore[method-assign]
+    asyncio.run(client._open(3, json.dumps({"host": "gone.internal", "port": 80}).encode()))
+    assert _open_err(ws)[0] == "dns_failure"
+
+
+def test_a_malformed_open_is_an_error() -> None:
+    client, ws = _client_with_ws()
+    asyncio.run(client._open(5, b"not json at all"))
+    assert _open_err(ws)[0] == "error"
+
+
+@pytest.mark.parametrize(
+    ("exc", "code"),
+    [
+        pytest.param(ConnectionRefusedError(111, "Connection refused"), "refused", id="rst"),
+        pytest.param(TimeoutError(), "timeout", id="silence"),
+        pytest.param(OSError(errno.ENETUNREACH, "unreachable"), "net_unreachable", id="net"),
+        pytest.param(OSError(errno.EHOSTUNREACH, "no route"), "host_unreachable", id="host"),
+        pytest.param(OSError(errno.EADDRNOTAVAIL, "Cannot assign"), "error", id="other"),
+    ],
+)
+def test_a_failed_dial_says_what_the_socket_said(
+    monkeypatch: pytest.MonkeyPatch, exc: BaseException, code: str
+) -> None:
+    client, ws = _client_with_ws()
+    monkeypatch.setattr(asyncio, "open_connection", _failing_connect({"10.0.0.5": exc}))
+    asyncio.run(client._open(7, json.dumps({"host": "10.0.0.5", "port": 445}).encode()))
+    assert _open_err(ws)[0] == code
+
+
+def test_several_addresses_report_the_most_informative_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Silence on one record and an RST on the next: the RST is what says a host is there."""
+    client, ws = _client_with_ws({"db.internal"})
+    _stub_resolver(client, {"db.internal": ["203.0.113.10", "203.0.113.11", "203.0.113.12"]})
+    monkeypatch.setattr(
+        asyncio,
+        "open_connection",
+        _failing_connect(
+            {
+                "203.0.113.10": TimeoutError(),
+                "203.0.113.11": OSError(errno.EHOSTUNREACH, "No route to host"),
+                "203.0.113.12": ConnectionRefusedError(111, "Connection refused"),
+            }
+        ),
+    )
+    asyncio.run(client._open(8, json.dumps({"host": "db.internal", "port": 5432}).encode()))
+    code, reason = _open_err(ws)
+    assert code == "refused"
+    assert "203.0.113.10" in reason and "203.0.113.12" in reason  # every address is still named
+
+
+def test_the_precedence_is_refused_then_host_then_net_then_timeout_then_error() -> None:
+    order = [
+        tunnel.TunnelDialError.ERROR,
+        tunnel.TunnelDialError.TIMEOUT,
+        tunnel.TunnelDialError.NET_UNREACHABLE,
+        tunnel.TunnelDialError.HOST_UNREACHABLE,
+        tunnel.TunnelDialError.REFUSED,
+    ]
+    for i, expected in enumerate(order):
+        assert tunnel.most_informative(order[: i + 1]) is expected
+    assert tunnel.most_informative([]) is tunnel.TunnelDialError.ERROR
+
+
+def test_the_codes_mirror_the_control_plane_vocabulary() -> None:
+    # TunnelDialError in ares/domain/network_assessment.py; ares only parses the prefix, so a value
+    # spelled differently here would silently read as "error" there.
+    assert {code.value for code in tunnel.TunnelDialError} == {
+        "refused",
+        "timeout",
+        "net_unreachable",
+        "host_unreachable",
+        "denied",
+        "dns_failure",
+        "error",
+    }
+
+
+def test_a_long_reason_loses_its_tail_never_its_code() -> None:
+    client, ws = _client_with_ws()
+    asyncio.run(client._fail_open(4, "x" * 5000, code=tunnel.TunnelDialError.TIMEOUT))
+    payload = _decode(ws.sent[0])[2].decode("utf-8")
+    assert payload.startswith("timeout: ")
+    assert len(payload) == tunnel._MAX_ERR_REASON
+
+
+# --- the ranges of a running Network Assessment (heartbeat scoped_networks, ARES-2634) ----------
+
+
+def _assessing(ranges: list[str], *, ceiling: bool = False, networks: list[str] | None = None):
+    """A manager that has heard ``ranges`` on a beat, and a client sharing its state."""
+    manager = TunnelManager(
+        "ws://x/api/v1/agent/tunnel",
+        "tok",
+        networks if networks is not None else ["10.0.0.0/24"],
+        ssl_context=None,
+        networks_are_ceiling=ceiling,
+    )
+    manager.sync(False, scoped_networks=ranges)
+    client = TunnelClient(
+        "ws://x/api/v1/agent/tunnel",
+        "tok",
+        manager._allowed_networks,
+        manager._allowed_hosts,
+        scoped_networks=manager._scoped_networks,
+        ssl_context=None,
+        networks_are_ceiling=ceiling,
+    )
+    return manager, client
+
+
+def test_a_literal_in_an_assessed_range_is_dialable_outside_the_detected_networks() -> None:
+    _, client = _assessing(["172.20.0.0/16"])
+    assert asyncio.run(client._approved_addresses("172.20.4.9", 445)) == ["172.20.4.9"]
+
+
+def test_an_assessed_range_widens_literals_and_never_names() -> None:
+    _, client = _assessing(["172.20.0.0/16"])
+    _stub_resolver(client, {"files.corp.local": ["172.20.4.9"]})
+    with pytest.raises(Refused):
+        asyncio.run(client._approved_addresses("files.corp.local", 445))
+
+
+def test_a_cgnat_assessed_range_is_dialable_but_its_metadata_endpoint_never_is() -> None:
+    """CGNAT needs local evidence on every other route; an assessed range is held to the same
+    private-space rule as the survey's reach test instead, and the dial guard still refuses the
+    metadata endpoint that lives there."""
+    _, client = _assessing(["100.100.0.0/16"])
+    assert asyncio.run(client._approved_addresses("100.100.7.1", 22)) == ["100.100.7.1"]
+    with pytest.raises(Refused, match="cloud metadata"):
+        asyncio.run(client._approved_addresses("100.100.100.200", 80))
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        pytest.param("203.0.113.0/24", id="public"),
+        pytest.param("0.0.0.0/0", id="everything"),
+        pytest.param("169.254.0.0/16", id="link-local"),
+        pytest.param("fd00::/8", id="ipv6"),
+        pytest.param("not-a-cidr", id="junk"),
+    ],
+)
+def test_a_range_outside_private_ipv4_is_refused_on_arrival(value: str) -> None:
+    manager, client = _assessing([value])
+    assert manager._scoped_networks == []
+    assert value in manager._refused_scoped_networks
+
+
+def test_ares_networks_stays_the_ceiling_for_assessed_ranges() -> None:
+    manager, client = _assessing(
+        ["10.0.1.0/24", "10.0.0.0/16"], ceiling=True, networks=["10.0.1.0/24"]
+    )
+    # the range inside the pin is kept; the supernet asks for everything else in it too
+    assert manager._scoped_networks == [ipaddress.ip_network("10.0.1.0/24")]
+    assert "ARES_NETWORKS" in manager._refused_scoped_networks["10.0.0.0/16"]
+    with pytest.raises(Refused):
+        asyncio.run(client._approved_addresses("10.0.2.5", 445))
+
+
+def test_each_beat_replaces_the_assessed_ranges_and_a_beat_without_them_clears_them() -> None:
+    manager, client = _assessing(["10.20.0.0/16"])
+    shared = manager._scoped_networks
+
+    manager.sync(False, scoped_networks=["10.30.0.0/16"])
+    assert shared is manager._scoped_networks  # the live client holds this same list
+    assert shared == [ipaddress.ip_network("10.30.0.0/16")]
+    with pytest.raises(Refused):
+        asyncio.run(client._approved_addresses("10.20.1.1", 445))  # the old range is gone
+
+    manager.sync(False)  # a beat that names none (nothing running, or an older control plane)
+    assert shared == []
+    with pytest.raises(Refused):
+        asyncio.run(client._approved_addresses("10.30.1.1", 445))

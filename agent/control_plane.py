@@ -10,6 +10,7 @@ from __future__ import annotations
 import os
 import platform
 import socket
+from enum import StrEnum
 
 import httpx
 
@@ -39,7 +40,20 @@ CAPABILITIES = [
     # host and port ares pushes for a live hunt, re-vetted against this agent's
     # registered networks before every dial (3.16.0, ARES-2424).
     "llm_probe",
+    # run a Network Assessment's survey task: a TCP connect sweep of the assessed ranges, domain
+    # controllers by DNS SRV, and raw connection attempts to the operator's must-not-reach ranges,
+    # whose verdicts ares decides. Also what tells ares this build codes every tunnel OPEN_ERR and
+    # follows the heartbeat's scoped_networks (3.20.0, ARES-2634).
+    "network_survey",
 ]
+
+
+class TaskType(StrEnum):
+    """The task types this build runs (a task's ``task_type``). ares mirrors them as
+    ``AgentTaskType``; anything else is failed on sight rather than mistaken for a scan."""
+
+    LOCAL_NETWORK_SCAN = "local_network_scan"
+    NETWORK_SURVEY = "network_survey"
 # read Services, EndpointSlices and workloads from a cluster API. Reported only when the operator
 # turned it on, unlike the list above, which is what the build can do. The distinction is the
 # point: this one needs credentials the agent does not otherwise hold, so an operator looking at
@@ -193,15 +207,21 @@ async def task_completed(
     discovered_hosts: list[dict],
     *,
     host_evidence: list[dict] | None = None,
+    survey: dict | None = None,
 ) -> None:
     """The authoritative end-of-scan report: every service found, plus the naming evidence.
 
     Both lists are re-sent in full rather than only the delta since the last progress post, because
     this call is what a server that missed a progress report reconciles against; the server dedups.
+
+    ``survey`` is a Network Assessment survey's result (agent.network_survey), sent only for that
+    task type. ares settles a survey from it alone and never reads its ``discovered_hosts``.
     """
     body: dict[str, object] = {"discovered_hosts": discovered_hosts}
     if host_evidence:
         body["host_evidence"] = host_evidence
+    if survey is not None:
+        body["survey"] = survey
     async with _client(settings) as client:
         resp = await client.post(
             f"/api/v1/agent/tasks/{task_id}/complete",

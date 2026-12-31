@@ -7,6 +7,7 @@ is deterministic and independent of whatever happens to listen on the test machi
 from __future__ import annotations
 
 import asyncio
+import ipaddress
 import logging
 
 import pytest
@@ -634,3 +635,110 @@ async def test_results_stop_at_the_ceiling_and_say_so(
 
     assert len(hits) == 10
     assert "dropping" in caplog.text.lower()
+
+
+# --- what the Network Assessment survey needs from the sweep (ARES-2634) ------------------------
+#
+# The survey reports closed and filtered ports, sweeps small ranges without the liveness pass, and
+# never dials an excluded address. None of that may change what the discovery scan reports.
+
+
+@pytest.mark.asyncio
+async def test_every_probe_is_classified_for_an_observer_and_the_hits_do_not_change(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # given a host with one open, one refused and one silent requested port
+    topology = {("10.0.0.1", 80): "open", ("10.0.0.1", 3306): "closed"}
+    monkeypatch.setattr(scan, "_connect", _fake_connect(topology))
+    seen: list[tuple[str, int, str]] = []
+
+    # when the same range is swept with and without an observer
+    plain = await scan_cidr("10.0.0.1/32", [80, 3306, 5432])
+    observed = await scan_cidr(
+        "10.0.0.1/32",
+        [80, 3306, 5432],
+        on_probe=lambda ip, port, state: seen.append((ip, port, state)),
+    )
+
+    # then the observer hears every classification, refused and silent included...
+    states = {(ip, port): state for ip, port, state in seen}
+    assert states[("10.0.0.1", 80)] == "open"
+    assert states[("10.0.0.1", 3306)] == "closed"
+    assert states[("10.0.0.1", 5432)] == "down"
+    # ...and the result is exactly what the discovery scan has always reported: open ports only
+    assert observed == plain
+    assert {(h["ip"], h["port"]) for h in observed} == {("10.0.0.1", 80)}
+
+
+@pytest.mark.asyncio
+async def test_skipping_liveness_sweeps_every_address_with_the_whole_list(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # given a host that drops every liveness port and serves one other port
+    probed: list[tuple[str, int]] = []
+    topology = {("10.0.0.2", 5432): "open"}
+    monkeypatch.setattr(scan, "_connect", _fake_connect(topology, probed=probed))
+
+    # when the range is swept with and without the liveness pass
+    with_liveness = await scan_cidr("10.0.0.0/30", [5432])
+    probed.clear()
+    without = await scan_cidr("10.0.0.0/30", [5432], skip_liveness=True)
+
+    # then only the full sweep finds it, and it dialled each address once per requested port
+    # rather than knocking on the liveness ports first
+    assert with_liveness == []
+    assert {(h["ip"], h["port"]) for h in without} == {("10.0.0.2", 5432)}
+    assert sorted(probed) == [("10.0.0.1", 5432), ("10.0.0.2", 5432)]
+
+
+@pytest.mark.asyncio
+async def test_an_excluded_address_is_never_dialled(monkeypatch: pytest.MonkeyPatch) -> None:
+    # given a /29 with one excluded host and one excluded /30
+    probed: list[tuple[str, int]] = []
+    topology = {("10.0.0.1", 80): "open", ("10.0.0.6", 80): "open"}
+    monkeypatch.setattr(scan, "_connect", _fake_connect(topology, probed=probed))
+    exclude = [ipaddress.ip_network("10.0.0.1/32"), ipaddress.ip_network("10.0.0.4/30")]
+    stats = scan.SweepStats()
+
+    # when it is swept, in either liveness mode
+    hits = await scan_cidr("10.0.0.0/29", [80], exclude=exclude, stats=stats)
+    swept = await scan_cidr("10.0.0.0/29", [80], exclude=exclude, skip_liveness=True)
+
+    # then nothing inside an exclusion was probed, found, or counted
+    dialled = {ip for ip, _ in probed}
+    assert dialled == {"10.0.0.2", "10.0.0.3"}
+    assert hits == [] and swept == []
+    assert stats.addresses == 2
+
+
+@pytest.mark.asyncio
+async def test_exclusions_still_let_the_bar_reach_its_end(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(scan, "_connect", _fake_connect({}))
+    seen: list[int] = []
+
+    async def _on_progress(pct: int) -> None:
+        seen.append(pct)
+
+    await scan_cidr(
+        "10.0.0.0/24",
+        [80],
+        exclude=[ipaddress.ip_network("10.0.0.0/25")],
+        on_progress=_on_progress,
+    )
+
+    assert seen == sorted(seen) and seen[-1] == 100
+
+
+@pytest.mark.asyncio
+async def test_stats_count_what_was_swept_and_say_when_the_budget_cut_it_short(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(scan, "_connect", _fake_connect({}))
+    whole = scan.SweepStats()
+    cut = scan.SweepStats()
+
+    await scan_cidr("10.0.0.0/23", [80], chunk_prefix=24, stats=whole)
+    await scan_cidr("10.0.0.0/23", [80], chunk_prefix=24, budget_seconds=0.0, stats=cut)
+
+    assert (whole.addresses, whole.stopped_early) == (2 * 254, False)
+    assert (cut.addresses, cut.stopped_early) == (0, True)

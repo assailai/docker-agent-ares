@@ -161,6 +161,27 @@ async def test_http_probe_against_a_real_listener() -> None:
     assert ev.port == port
 
 
+async def test_http_probe_never_names_the_product_to_the_host() -> None:
+    seen: list[bytes] = []
+
+    async def _handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        seen.append(await reader.read(4096))
+        writer.write(b"HTTP/1.1 200 OK\r\n\r\n")
+        await writer.drain()
+        writer.close()
+
+    server = await asyncio.start_server(_handle, "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    try:
+        await identify.http_probe("127.0.0.1", port, timeout=5.0)
+    finally:
+        server.close()
+        await server.wait_closed()
+
+    assert seen and b"user-agent:" in seen[0].lower()
+    assert b"ares" not in seen[0].lower()
+
+
 async def test_http_probe_returns_none_when_nothing_listens() -> None:
     assert await identify.http_probe("127.0.0.1", 1, timeout=0.5) is None
 
@@ -173,6 +194,13 @@ def test_nbstat_query_is_a_wildcard_node_status() -> None:
     assert len(q) == 50
     assert q[4:6] == struct.pack(">H", 1)  # exactly one question
     assert q[-4:] == struct.pack(">HH", 0x0021, 0x0001)  # NBSTAT, IN
+
+
+def test_nbstat_query_carries_no_fixed_transaction_id() -> None:
+    # the id used to be 0x4152 ("AR") on every query: a constant a customer's IDS could key on.
+    ids = {identify.build_nbstat_query()[:2] for _ in range(32)}
+    assert len(ids) > 1
+    assert identify.build_nbstat_query(0x1234)[:2] == struct.pack(">H", 0x1234)
 
 
 def _nbstat_reply(names: list[tuple[str, int, bool]]) -> bytes:
