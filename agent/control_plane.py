@@ -45,6 +45,11 @@ CAPABILITIES = [
     # whose verdicts ares decides. Also what tells ares this build codes every tunnel OPEN_ERR and
     # follows the heartbeat's scoped_networks (3.20.0, ARES-2634).
     "network_survey",
+    # run a Network Assessment's mid-run probe task: a few TCP ports and UDP checks on a few hosts,
+    # held to the run's assessed and must-not-reach ranges, in a lane of its own so it never waits
+    # behind a survey. Also what tells ares this build runs the survey's UDP checks (its `udp` and
+    # `intrusive` fields) and claims probes through the filtered poll (3.21.0, ARES-2635).
+    "network_probe",
 ]
 
 
@@ -54,6 +59,9 @@ class TaskType(StrEnum):
 
     LOCAL_NETWORK_SCAN = "local_network_scan"
     NETWORK_SURVEY = "network_survey"
+    NETWORK_PROBE = "network_probe"
+
+
 # read Services, EndpointSlices and workloads from a cluster API. Reported only when the operator
 # turned it on, unlike the list above, which is what the build can do. The distinction is the
 # point: this one needs credentials the agent does not otherwise hold, so an operator looking at
@@ -153,9 +161,15 @@ async def heartbeat(
     return resp.json()
 
 
-async def poll_tasks(settings: Settings, token: str) -> list[dict]:
+async def poll_tasks(settings: Settings, token: str, *, task_type: str | None = None) -> list[dict]:
+    """Claim the tasks waiting for this agent, or only those of ``task_type`` when given.
+
+    The filter is for a control plane whose heartbeat says ``probe_poll``: it lets the agent claim
+    a probe while a scan or a survey runs without claiming the next scan along with it.
+    """
+    params = {"task_type": task_type} if task_type else None
     async with _client(settings) as client:
-        resp = await client.get("/api/v1/agent/tasks", headers=_auth(token))
+        resp = await client.get("/api/v1/agent/tasks", headers=_auth(token), params=params)
     resp.raise_for_status()
     return resp.json().get("tasks", []) or []
 
@@ -208,20 +222,24 @@ async def task_completed(
     *,
     host_evidence: list[dict] | None = None,
     survey: dict | None = None,
+    probe: dict | None = None,
 ) -> None:
     """The authoritative end-of-scan report: every service found, plus the naming evidence.
 
     Both lists are re-sent in full rather than only the delta since the last progress post, because
     this call is what a server that missed a progress report reconciles against; the server dedups.
 
-    ``survey`` is a Network Assessment survey's result (agent.network_survey), sent only for that
-    task type. ares settles a survey from it alone and never reads its ``discovered_hosts``.
+    ``survey`` is a Network Assessment survey's result (agent.network_survey) and ``probe`` a
+    mid-run probe's (agent.network_probe), each sent only for its task type. ares settles either
+    from it alone and never reads its ``discovered_hosts``.
     """
     body: dict[str, object] = {"discovered_hosts": discovered_hosts}
     if host_evidence:
         body["host_evidence"] = host_evidence
     if survey is not None:
         body["survey"] = survey
+    if probe is not None:
+        body["probe"] = probe
     async with _client(settings) as client:
         resp = await client.post(
             f"/api/v1/agent/tasks/{task_id}/complete",

@@ -2,7 +2,7 @@
 
 A Network Assessment is an internal network pentest whose every packet leaves from this agent.
 Before the engine starts, ares queues one survey task. The agent runs it on the customer's network
-and reports raw results, in four parts:
+and reports raw results, in up to five parts:
 
 1. **A TCP connect sweep** of the assessed ranges: per address that answered, the ports that
    accepted and the ports that refused, and a count of the rest (filtered: nothing came back). It
@@ -15,6 +15,9 @@ and reports raw results, in four parts:
 4. **Must-not-reach tests** (:mod:`agent.reach_test`): connection attempts from this segment to
    ranges and ports the operator says it must NOT reach. Raw outcomes only; ares decides every
    verdict (``judge_pair``), never this agent.
+5. **UDP checks** (:mod:`agent.udp_checks`, ARES-2635), when the request names any (``udp``): NTP,
+   IPMI, SSDP and, on an intrusive run only, SNMP, sent to the hosts that answered the sweep and
+   reported on each host as ``udp_services``. Never into a must-not-reach range.
 
 Scope. Each assessed range goes through the scan task's own ``_authorized_target`` (ARES_NETWORKS
 when set, otherwise what this agent detected for itself); a range it refuses lands in
@@ -26,15 +29,18 @@ never-dial list (100.100.100.200 inside a CGNAT range, say).
 
 Time. Everything happens inside ``budget_seconds``. The parts run one after another, cheapest and
 most decisive first: DNS, then the reach tests (at most half the budget), then the sweep (leaving a
-tenth for names), then names. One after another rather than together, so the sweep's thousands of
-connects cannot crowd out a reach attempt and turn a reachable port into a timeout, which
-``judge_pair`` would read as BLOCKED. When the budget runs out mid-sweep or mid-reach the result
-says so (``budget_exhausted``) and reports what was done. The sweep checks the clock between
-chunks, as the scan task does, so the last chunk it starts may finish a little past the budget.
+tenth for names, and a tenth for UDP checks when there are any), then names, then UDP checks. One
+after another rather than together, so the sweep's thousands of connects cannot crowd out a reach
+attempt and turn a reachable port into a timeout, which ``judge_pair`` would read as BLOCKED. When
+the budget runs out mid-sweep, mid-reach or mid-UDP the result says so (``budget_exhausted``) and
+reports what was done. The sweep checks the clock between chunks, as the scan task does, so the
+last chunk it starts may finish a little past the budget.
 
 Nothing here sends a name of its own: no client name, no user agent, no identifying value. A
 NetBIOS node-status request asks the host for its names and offers none, the DNS queries name only
-the customer's domain, and a TCP connect carries no payload.
+the customer's domain, a TCP connect carries no payload, and the UDP checks are standard requests
+with random transaction ids (the SNMP one offers the community ``public``, and only when the run is
+intrusive).
 
 The wire shape is defined in ares' ``ares/domain/network_assessment.py``; this module mirrors
 ``NetworkSurveyRequest`` and ``NetworkSurveyResult`` field for field, and the two must change
@@ -62,6 +68,7 @@ from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
+    StrictBool,
     StrictInt,
     StrictStr,
     ValidationError,
@@ -69,8 +76,9 @@ from pydantic import (
     model_validator,
 )
 
-from agent import dial_guard, identify, scan
+from agent import dial_guard, identify, scan, udp_checks
 from agent.reach_test import ReachTest, run_reach_tests
+from agent.udp_checks import UdpCheckResult, UdpService
 
 logger = logging.getLogger("ares.agent.network_survey")
 
@@ -119,6 +127,8 @@ MAX_DNS_NAME: Final = 253
 REACH_BUDGET_SHARE: Final = 0.5
 #: what the sweep leaves for naming, when naming is on
 NAMING_RESERVE_SHARE: Final = 0.1
+#: what the sweep and naming leave for the UDP checks, when the request names any
+UDP_RESERVE_SHARE: Final = 0.1
 #: wall clock for the whole domain-controller lookup, and for any one DNS query inside it
 DNS_PHASE_SECONDS: Final = 30.0
 DNS_QUERY_LIFETIME: Final = 5.0
@@ -136,8 +146,9 @@ _OVERFLOW_HOSTS: Final = 4_096
 # where each part sits on the task's progress bar
 _BAND_DNS: Final = (0, 2)
 _BAND_REACH: Final = (2, 15)
-_BAND_SWEEP: Final = (15, 92)
-_BAND_NAMES: Final = (92, 99)
+_BAND_SWEEP: Final = (15, 90)
+_BAND_NAMES: Final = (90, 95)
+_BAND_UDP: Final = (95, 99)
 
 
 class SurveyRequestError(ValueError):
@@ -166,7 +177,7 @@ def _is_assessable(network: _Network) -> bool:
     return any(network.subnet_of(allowed) for allowed in _ASSESSABLE_V6)
 
 
-def _validated_cidr(raw: str, *, max_addresses: int | None) -> str:
+def validated_cidr(raw: str, *, max_addresses: int | None) -> str:
     try:
         network = parse_network(raw)
     except ValueError as exc:
@@ -184,7 +195,7 @@ def _validated_cidr(raw: str, *, max_addresses: int | None) -> str:
     return str(network)
 
 
-def _valid_port(port: int) -> int:
+def valid_port(port: int) -> int:
     if not 1 <= port <= MAX_PORT:
         raise ValueError(f"port {port} is outside 1-65535")
     return port
@@ -207,12 +218,12 @@ class MustNotReach(BaseModel):
     @field_validator("cidr")
     @classmethod
     def _cidr(cls, value: str) -> str:
-        return _validated_cidr(value, max_addresses=None)
+        return validated_cidr(value, max_addresses=None)
 
     @field_validator("ports")
     @classmethod
     def _ports(cls, value: tuple[int, ...]) -> tuple[int, ...]:
-        return tuple(sorted({_valid_port(p) for p in value}))
+        return tuple(sorted({valid_port(p) for p in value}))
 
     @model_validator(mode="after")
     def _hosts_inside(self) -> MustNotReach:
@@ -242,12 +253,26 @@ class NetworkSurveyRequest(BaseModel):
     must_not_reach: tuple[MustNotReach, ...] = Field(default=(), max_length=MAX_MUST_NOT_REACH)
     reach_sample: StrictInt = Field(default=DEFAULT_REACH_SAMPLE, ge=1, le=MAX_PAIR_HOSTS)
     budget_seconds: StrictInt = Field(default=1_800, ge=60, le=14_400)
+    #: the UDP checks to send to every host that answered the sweep (ARES-2635)
+    udp: tuple[UdpService, ...] = Field(default=(), max_length=16)
+    #: an intrusive run, which is the only kind that may offer SNMP a community string
+    intrusive: StrictBool = False
+
+    @model_validator(mode="after")
+    def _udp_allowed(self) -> NetworkSurveyRequest:
+        udp_checks.requested_checks(self.udp, intrusive=self.intrusive)
+        return self
+
+    @field_validator("udp")
+    @classmethod
+    def _udp(cls, value: tuple[UdpService, ...]) -> tuple[UdpService, ...]:
+        return tuple(dict.fromkeys(value))
 
     @field_validator("cidrs")
     @classmethod
     def _cidrs(cls, value: tuple[str, ...]) -> tuple[str, ...]:
         return tuple(
-            dict.fromkeys(_validated_cidr(v, max_addresses=MAX_CIDR_ADDRESSES) for v in value)
+            dict.fromkeys(validated_cidr(v, max_addresses=MAX_CIDR_ADDRESSES) for v in value)
         )
 
     @field_validator("exclude")
@@ -264,7 +289,7 @@ class NetworkSurveyRequest(BaseModel):
     @field_validator("tcp_ports")
     @classmethod
     def _ports(cls, value: tuple[int, ...]) -> tuple[int, ...]:
-        return tuple(sorted({_valid_port(p) for p in value}))
+        return tuple(sorted({valid_port(p) for p in value}))
 
     @field_validator("domain")
     @classmethod
@@ -296,15 +321,15 @@ def parse_request(raw: object) -> NetworkSurveyRequest:
     try:
         return NetworkSurveyRequest.model_validate(raw)
     except ValidationError as exc:
-        raise SurveyRequestError(_plain(exc)) from None
+        raise SurveyRequestError(plain_errors(exc)) from None
 
 
-def _plain(exc: ValidationError) -> str:
+def plain_errors(exc: ValidationError, *, subject: str = "survey") -> str:
     """The first few validation errors as one line, without pydantic's boilerplate."""
     errors = exc.errors()
     parts = []
     for error in errors[:3]:
-        where = ".".join(str(part) for part in error["loc"]) or "survey"
+        where = ".".join(str(part) for part in error["loc"]) or subject
         message = str(error["msg"]).removeprefix("Value error, ")
         parts.append(f"{where}: {message}")
     more = len(errors) - len(parts)
@@ -323,6 +348,8 @@ class SurveyHost(BaseModel):
     filtered_count: int = 0
     netbios_name: str | None = None
     ptr_name: str | None = None
+    #: the UDP checks sent to this host, one result each, in the order the request named them
+    udp_services: list[UdpCheckResult] = []
 
 
 class DomainController(BaseModel):
@@ -609,6 +636,45 @@ async def _name_hosts(
         bar.at(_BAND_NAMES, (index + len(batch)) / len(hosts))
 
 
+async def _check_udp(
+    hosts: list[SurveyHost],
+    *,
+    request: NetworkSurveyRequest,
+    deadline: float,
+    clock: Callable[[], float],
+    bar: _Bar,
+    check: udp_checks.Check,
+) -> bool:
+    """Send the requested UDP checks to the hosts that answered and attach each result to its host.
+
+    Hosts with an open TCP port go first and hosts that only refused after them, so a deadline
+    that cuts the checks short drops the hosts least likely to serve anything. Returns whether
+    every check ran.
+    """
+    tiers = ([host for host in hosts if host.open], [host for host in hosts if not host.open])
+    jobs = [(host, service) for tier in tiers for service in request.udp for host in tier]
+    if not jobs:
+        return True
+    logger.info(
+        "Survey sending %d UDP check(s) (%s) to %d host(s)",
+        len(jobs),
+        ", ".join(request.udp),
+        len(hosts),
+    )
+    results, complete = await udp_checks.run_checks(
+        [(host.ip, service) for host, service in jobs],
+        intrusive=request.intrusive,
+        deadline=deadline,
+        clock=clock,
+        check=check,
+        on_progress=lambda done, total: bar.at(_BAND_UDP, done / total),
+    )
+    for (host, _), result in zip(jobs, results, strict=True):
+        if result is not None:
+            host.udp_services.append(result)
+    return complete
+
+
 async def run_survey(
     request: NetworkSurveyRequest,
     *,
@@ -618,12 +684,14 @@ async def run_survey(
     on_progress: Callable[[int], None] | None = None,
     clock: Callable[[], float] = time.monotonic,
     resolver: Any | None = None,
+    udp_check: udp_checks.Check = udp_checks.run_check,
 ) -> NetworkSurveyResult:
     """Run one survey and return what it found. See the module docstring for the parts and order.
 
     ``authorize`` is the scan task's scope check (``agent.main._authorized_target``): the network
     a range may be swept as, or ValueError saying why not. ``reach_ceiling`` is ARES_NETWORKS,
-    parsed, for :func:`agent.dial_guard.segment_refusal` (None when it is unset).
+    parsed, for :func:`agent.dial_guard.segment_refusal` (None when it is unset). UDP checks go
+    only to hosts the sweep found, which are inside an authorized range by construction.
     """
     started = clock()
     deadline = started + request.budget_seconds
@@ -679,7 +747,10 @@ async def run_survey(
 
     # 3. the sweep, one authorized range after another, sharing what is left of the budget
     naming = sweep.reverse_dns or sweep.netbios
-    sweep_deadline = deadline - (request.budget_seconds * NAMING_RESERVE_SHARE if naming else 0)
+    naming_deadline = deadline - (request.budget_seconds * UDP_RESERVE_SHARE if request.udp else 0)
+    sweep_deadline = naming_deadline - (
+        request.budget_seconds * NAMING_RESERVE_SHARE if naming else 0
+    )
     states = _PortStates(request.tcp_ports)
     total = sum(net.num_addresses for net in networks) or 1
     covered = 0
@@ -734,7 +805,15 @@ async def run_survey(
             states.dropped,
         )
 
-    # 4. names for what answered, with whatever time is left
-    await _name_hosts(result.hosts, sweep=sweep, deadline=deadline, clock=clock, bar=bar)
+    # 4. names for what answered, leaving the UDP checks their share
+    await _name_hosts(result.hosts, sweep=sweep, deadline=naming_deadline, clock=clock, bar=bar)
     bar.at(_BAND_NAMES, 1.0)
+
+    # 5. UDP checks on what answered, with whatever time is left
+    if request.udp:
+        complete = await _check_udp(
+            result.hosts, request=request, deadline=deadline, clock=clock, bar=bar, check=udp_check
+        )
+        result.budget_exhausted |= not complete
+    bar.at(_BAND_UDP, 1.0)
     return result

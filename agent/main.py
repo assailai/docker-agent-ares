@@ -28,6 +28,7 @@ import httpx
 from agent import (
     control_plane,
     netdetect,
+    network_probe,
     network_survey,
     reach_schedule,
     reachability,
@@ -129,6 +130,12 @@ _paused = asyncio.Event()
 # Set once any heartbeat has been answered, so the reachability loop can tell "the dashboard has not
 # said yet" from "this control plane is too old to say". See _redetect_loop.
 _beat_answered = asyncio.Event()
+# Whether the last heartbeat said this control plane can filter a poll by task type ("probe_poll":
+# true, ARES-2635). While it can, the poll loop runs scans and surveys in the background and keeps
+# claiming probes beside them; while it cannot, the loop keeps its old shape and claims nothing
+# while it works. Module state for the same reason _cadence is. A beat without the field turns it
+# off, so a control plane rolled back to before the filter is never sent one.
+_probe_poll = {"on": False}
 # the control plane's AgentMode.PAUSED, as it arrives on the heartbeat's operational_mode.
 _PAUSED_MODE = "paused"
 # captured at import (process start) so heartbeats can report uptime since connect.
@@ -272,6 +279,7 @@ async def _preflight(state: AgentState, ssl_context: ssl.SSLContext) -> None:
         # registration token, and this is the first proof the long-lived agent token works.
         logger.info("Preflight: control plane OK (%s)", settings.base_url)
         _apply_auto_rescan(resp.get("auto_rescan"), state=state)
+        _probe_poll["on"] = resp.get("probe_poll") is True
     except (httpx.HTTPError, OSError) as exc:
         logger.error("Preflight: control plane FAILED: %s%s", _reason(exc), _tls_hint(exc))
 
@@ -497,6 +505,7 @@ async def _heartbeat_loop(state: AgentState, tunnel: TunnelManager) -> None:
             _record_contact()  # feed the watchdog + refresh the healthcheck marker
             _cadence["heartbeat"] = resp.get("heartbeat_interval_seconds", _cadence["heartbeat"])
             _apply_auto_rescan(resp.get("auto_rescan"), state=state)
+            _probe_poll["on"] = resp.get("probe_poll") is True
             tunnel.sync(
                 bool(resp.get("tunnel_required")),
                 allowed_hosts=_allowed_hosts(resp.get("tunnel_allowed_hosts")),
@@ -815,6 +824,9 @@ async def _run_task(token: str, task: dict) -> None:
     if task_type == TaskType.NETWORK_SURVEY:
         await _run_survey_task(token, task)
         return
+    if task_type == TaskType.NETWORK_PROBE:
+        await _run_probe_task(token, task)
+        return
     cidr = task.get("target_network")
     config = task.get("tool_config") or {}
     if not cidr:
@@ -1013,6 +1025,58 @@ async def _run_survey_task(token: str, task: dict) -> None:
         await control_plane.task_failed(settings, token, task_id, f"{type(exc).__name__}: {exc}")
     finally:
         await percentages.close()
+
+
+async def _run_probe_task(token: str, task: dict) -> None:
+    """Run a Network Assessment's mid-run probe (agent.network_probe) and report it.
+
+    Validated before task_started, like a survey. Scope is judged per host inside the probe, so a
+    host this agent will not touch is reported in the result's ``refused`` and the rest still run.
+    No progress is posted: a probe lasts two minutes at most and its run is waiting on the result.
+    """
+    task_id = task["id"]
+    config = task.get("tool_config") or {}
+    try:
+        request = network_probe.parse_request(config.get("probe"))
+    except network_probe.ProbeRequestError as exc:
+        logger.warning("Refused probe task %s: %s", task_id, exc)
+        await control_plane.task_failed(settings, token, task_id, reason=f"bad probe: {exc}")
+        return
+    await control_plane.task_started(settings, token, task_id)
+    try:
+        logger.info(
+            "Probing %d host(s) for task %s: %d TCP port(s), UDP checks %s, budget %ds",
+            len(request.hosts),
+            task_id,
+            len(request.tcp_ports),
+            ", ".join(request.udp) or "none",
+            request.budget_seconds,
+        )
+        result = await _unless_paused(
+            asyncio.create_task(
+                network_probe.run_probe(
+                    request, authorize=_authorized_target, ceiling=_operator_ceiling()
+                )
+            )
+        )
+        if result is None:
+            logger.warning("Paused mid-probe; handing task %s back.", task_id)
+            await _hand_back(token, task_id)
+            return
+        await control_plane.task_completed(settings, token, task_id, [], probe=result.as_wire())
+        logger.info(
+            "Reported probe %s for task %s: %d TCP attempt(s), %d UDP check(s), %d refused",
+            request.probe_id,
+            task_id,
+            len(result.tcp),
+            len(result.udp),
+            len(result.refused),
+        )
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:  # noqa: BLE001 - report any probe failure instead of dropping it
+        logger.error("Probe task %s failed: %s", task_id, exc)
+        await control_plane.task_failed(settings, token, task_id, f"{type(exc).__name__}: {exc}")
 
 
 def _detection_scope() -> str:
@@ -1256,24 +1320,147 @@ async def _work_through(token: str, tasks: list[dict]) -> None:
         await _run_task(token, task)
 
 
-async def _poll_loop(state: AgentState) -> None:
-    failures = 0
-    while True:
-        # a paused agent asks for nothing; the control plane holds its tasks until Resume.
-        if not _paused.is_set():
+class _Lanes:
+    """Where claimed tasks run (ARES-2635).
+
+    The main lane runs scans and surveys, one polled batch after another, as the poll loop always
+    has. The probe lane runs ``network_probe`` tasks one at a time beside it, so a probe a run is
+    waiting on never queues behind a survey that may take an hour. Each lane follows a pause on its
+    own: a running task is cancelled and handed back by ``_unless_paused``, and a claimed task not
+    yet started goes back before it starts.
+    """
+
+    def __init__(self, token: str) -> None:
+        self._token = token
+        self._main: asyncio.Task[None] | None = None
+        # tasks a filtered poll returned that are not probes: they run after the batch in hand
+        self.backlog: list[dict] = []
+        self._probe_gate = asyncio.Semaphore(1)
+        self._probes: dict[str, asyncio.Task[None]] = {}
+
+    def main_busy(self) -> bool:
+        return self._main is not None and not self._main.done()
+
+    def reap_main(self) -> None:
+        """Forget a finished background batch, raising what it raised so the poll loop reports it
+        exactly as it reported a batch it ran itself."""
+        if self._main is None or not self._main.done():
+            return
+        finished, self._main = self._main, None
+        if finished.cancelled():
+            return
+        exc = finished.exception()
+        if exc is not None:
+            raise exc
+
+    def start_main(self, tasks: list[dict]) -> None:
+        self._main = asyncio.create_task(_work_through(self._token, tasks))
+
+    def start_probes(self, tasks: list[dict]) -> None:
+        for task in tasks:
+            task_id = str(task["id"])
+            if task_id in self._probes:
+                continue  # claimed again while this agent still holds it
+            running = asyncio.create_task(self._run_probe(task))
+            self._probes[task_id] = running
+            running.add_done_callback(lambda _done, key=task_id: self._probes.pop(key, None))
+
+    async def _run_probe(self, task: dict) -> None:
+        async with self._probe_gate:
             try:
-                tasks = await control_plane.poll_tasks(settings, state.agent_token or "")
-                if failures:
-                    logger.info("Task polling recovered after %d failed attempt(s).", failures)
-                    failures = 0
-                _record_contact()  # a successful poll is also live contact with Ares
-                await _work_through(state.agent_token or "", tasks)
+                if _paused.is_set():
+                    await _hand_back(self._token, task["id"])
+                    return
+                await _run_task(self._token, task)
             except asyncio.CancelledError:
                 raise
-            except Exception as exc:  # noqa: BLE001 - keep polling through any transient error
-                failures += 1
-                _log_repeated_failure("task poll", failures, exc)
-        await asyncio.sleep(_cadence["poll"])
+            except Exception as exc:  # noqa: BLE001 - nothing awaits this lane, so say it here
+                logger.warning("Probe task %s could not be reported: %s", task["id"], _reason(exc))
+
+    async def hand_back_backlog(self) -> None:
+        backlog, self.backlog = self.backlog, []
+        for task in backlog:
+            await _hand_back(self._token, task["id"])
+
+    async def close(self) -> None:
+        """Cancel both lanes and wait for them, so no task outlives the loop that claimed it."""
+        running = [t for t in (self._main, *self._probes.values()) if t is not None]
+        for task in running:
+            task.cancel()
+        await asyncio.gather(*running, return_exceptions=True)
+
+
+def _is_probe(task: dict) -> bool:
+    return task.get("task_type") == TaskType.NETWORK_PROBE
+
+
+async def _dispatch(lanes: _Lanes, token: str, tasks: list[dict], *, busy: bool) -> None:
+    """Send probes to the probe lane and everything else to the main lane.
+
+    Against a control plane without ``probe_poll`` the main lane's batch runs right here, inline,
+    which is the poll loop's old shape: nothing more is claimed until it is done.
+    """
+    lanes.start_probes([task for task in tasks if _is_probe(task)])
+    others = [task for task in tasks if not _is_probe(task)]
+    if busy:
+        lanes.backlog.extend(others)  # a filtered poll should return none of these
+        return
+    batch, lanes.backlog = [*lanes.backlog, *others], []
+    if not batch:
+        return
+    if _probe_poll["on"]:
+        lanes.start_main(batch)
+        return
+    await _work_through(token, batch)
+
+
+async def _claim(token: str, *, busy: bool) -> list[dict] | None:
+    """What one tick claims: every waiting task while the main lane is free, probes only while it
+    is busy and the control plane can filter, and nothing at all (None) otherwise."""
+    if not busy:
+        return await control_plane.poll_tasks(settings, token)
+    if _probe_poll["on"]:
+        return await control_plane.poll_tasks(settings, token, task_type=TaskType.NETWORK_PROBE)
+    return None
+
+
+async def _poll_loop(state: AgentState) -> None:
+    """Claim tasks on the poll cadence and run them in their lane (see :class:`_Lanes`).
+
+    While the main lane is busy, a control plane that said ``probe_poll`` is asked for probes only
+    (``?task_type=network_probe``), so a probe is claimed and run while a scan or survey goes on
+    and the next scan is not claimed until there is room for it. Any other control plane is asked
+    for nothing until the batch is done, exactly as before.
+    """
+    token = state.agent_token or ""
+    lanes = _Lanes(token)
+    failures = 0
+    try:
+        while True:
+            # a paused agent asks for nothing; the control plane holds its tasks until Resume.
+            if _paused.is_set():
+                await lanes.hand_back_backlog()
+            else:
+                try:
+                    lanes.reap_main()
+                    busy = lanes.main_busy()
+                    tasks = await _claim(token, busy=busy)
+                    if tasks is not None:
+                        if failures:
+                            logger.info(
+                                "Task polling recovered after %d failed attempt(s).", failures
+                            )
+                            failures = 0
+                        _record_contact()  # a successful poll is also live contact with Ares
+                        await _dispatch(lanes, token, tasks, busy=busy)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:  # noqa: BLE001 - keep polling through any transient error
+                    failures += 1
+                    _log_repeated_failure("task poll", failures, exc)
+            await asyncio.sleep(_cadence["poll"])
+    finally:
+        await lanes.close()
 
 
 async def _register_with_retries(state: AgentState, networks: list[str]) -> AgentState | None:

@@ -8,10 +8,11 @@ than silently going on as the agent it already was."""
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import ipaddress
 import logging
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 from unittest.mock import Mock
@@ -66,6 +67,8 @@ def _fresh_pause_signal(monkeypatch: pytest.MonkeyPatch) -> None:
     # an asyncio.Event binds to the first loop that waits on it, and every test runs its own loop,
     # so the agent's pause signal is made fresh for each one (and starts unpaused).
     monkeypatch.setattr(main, "_paused", asyncio.Event())
+    # and every test starts against a control plane that has not said it can filter a poll
+    monkeypatch.setitem(main._probe_poll, "on", False)
 
 
 @pytest.fixture
@@ -401,6 +404,8 @@ class _SurveyPosts:
     failed: list[str] = field(default_factory=list)
     released: list[str] = field(default_factory=list)
     progress: list[int] = field(default_factory=list)
+    #: the probe bodies of completed probe tasks, kept apart from the survey completions above
+    probes: list[dict] = field(default_factory=list)
 
 
 def _survey_posts(monkeypatch: pytest.MonkeyPatch) -> _SurveyPosts:
@@ -409,7 +414,10 @@ def _survey_posts(monkeypatch: pytest.MonkeyPatch) -> _SurveyPosts:
     async def _started(_s, _t, task_id):
         posts.started.append(task_id)
 
-    async def _completed(_s, _t, _task_id, hosts, *, host_evidence=None, survey=None):
+    async def _completed(_s, _t, _task_id, hosts, *, host_evidence=None, survey=None, probe=None):
+        if probe is not None:
+            posts.probes.append(probe)
+            return
         posts.completed.append((hosts, survey))
 
     async def _failed(_s, _t, _task_id, reason):
@@ -573,6 +581,365 @@ async def test_a_survey_end_to_end_reports_the_range_it_refused_and_sweeps_the_r
     assert "ARES_NETWORKS" in survey["refused_cidrs"]["10.6.0.0/30"]
     assert [(h["ip"], h["open"]) for h in survey["hosts"]] == [("10.5.0.1", [80])]
     assert {ip for ip, _ in probed} == {"10.5.0.1", "10.5.0.2"}
+
+
+# --- probe tasks and the probe lane (ARES-2635) --------------------------------------------------
+
+
+def _probe_task(probe: object, task_id: str = "p1") -> dict:
+    return {"id": task_id, "task_type": "network_probe", "tool_config": {"probe": probe}}
+
+
+_PROBE = {
+    "probe_id": "probe-1",
+    "hosts": ["10.5.0.10"],
+    "tcp_ports": [445],
+    "assessed": ["10.5.0.0/24"],
+    "budget_seconds": 30,
+}
+
+
+async def test_a_probe_task_runs_the_probe_and_reports_it_in_the_complete_body(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    posts = _survey_posts(monkeypatch)
+    seen: dict[str, object] = {}
+
+    async def _fake_probe(request, **kwargs):
+        seen.update(kwargs, request=request)
+        return main.network_probe.NetworkProbeResult(probe_id=request.probe_id)
+
+    monkeypatch.setattr(main.network_probe, "run_probe", _fake_probe)
+    monkeypatch.setattr(main.settings, "networks", "")
+
+    await main._run_task("tok", _probe_task(_PROBE))
+
+    assert posts.started == ["p1"]
+    assert posts.failed == [] and posts.completed == []
+    assert posts.probes == [
+        {"version": 1, "probe_id": "probe-1", "tcp": [], "udp": [], "refused": []}
+    ]
+    assert seen["authorize"] is main._authorized_target  # the scan task's own scope rule
+    assert seen["ceiling"] is None
+
+
+async def test_a_probe_this_agent_will_not_run_fails_before_it_starts(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    posts = _survey_posts(monkeypatch)
+
+    async def _should_not_run(*_a, **_k):
+        raise AssertionError("a probe that failed validation must never run")
+
+    monkeypatch.setattr(main.network_probe, "run_probe", _should_not_run)
+
+    too_many = [f"10.5.0.{i}" for i in range(17)]
+    await main._run_task("tok", _probe_task({**_PROBE, "hosts": too_many}))
+
+    assert posts.started == []
+    assert len(posts.failed) == 1 and posts.failed[0].startswith("bad probe: hosts")
+
+
+async def test_a_probe_that_raises_is_reported_failed(monkeypatch: pytest.MonkeyPatch) -> None:
+    posts = _survey_posts(monkeypatch)
+
+    async def _boom(*_a, **_k):
+        raise RuntimeError("socket table full")
+
+    monkeypatch.setattr(main.network_probe, "run_probe", _boom)
+
+    await main._run_task("tok", _probe_task(_PROBE))
+
+    assert posts.failed == ["RuntimeError: socket table full"]
+    assert posts.probes == []
+
+
+async def test_a_pause_mid_probe_hands_the_task_back(monkeypatch: pytest.MonkeyPatch) -> None:
+    posts = _survey_posts(monkeypatch)
+    probing, cancelled = asyncio.Event(), []
+
+    async def _never_ending(*_a, **_k):
+        probing.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            cancelled.append(True)
+            raise
+
+    monkeypatch.setattr(main.network_probe, "run_probe", _never_ending)
+
+    running = asyncio.create_task(main._run_task("tok", _probe_task(_PROBE)))
+    await probing.wait()
+    main._paused.set()
+    await running
+
+    assert cancelled == [True]
+    assert posts.released == ["p1"]
+    assert posts.probes == [] and posts.failed == []
+
+
+@pytest.mark.usefixtures("_instant_loop")
+async def test_the_heartbeat_follows_whether_the_control_plane_can_filter_a_poll(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seen: list[bool] = []
+    tunnel = Mock()
+    tunnel.sync.side_effect = lambda *_a, **_k: seen.append(main._probe_poll["on"])
+    beats: list[object] = [{"probe_poll": True}, {"probe_poll": "yes"}, {"probe_poll": True}, {}]
+    monkeypatch.setattr(main.control_plane, "heartbeat", _scripted_heartbeat(beats))
+
+    with pytest.raises(asyncio.CancelledError):
+        await main._heartbeat_loop(AgentState(agent_id="agent-1", agent_token="tok"), tunnel)
+
+    # only a real true turns it on, and a beat without the field turns it off again
+    assert seen == [True, False, True, False]
+
+
+async def _until(condition: Callable[[], object], *, timeout: float = 3.0) -> None:
+    """Wait, on the real clock, until ``condition()`` holds."""
+    deadline = asyncio.get_running_loop().time() + timeout
+    while not condition():
+        assert asyncio.get_running_loop().time() < deadline, "timed out waiting"
+        await asyncio.sleep(0.001)
+
+
+@dataclass
+class _Polls:
+    """What each poll asked for, and whether the survey was running when it asked."""
+
+    calls: list[tuple[str | None, bool]] = field(default_factory=list)
+
+
+def _lane_world(
+    monkeypatch: pytest.MonkeyPatch, *, batches: list[list[dict]], filtered: list[list[dict]]
+) -> tuple[_SurveyPosts, _Polls, asyncio.Event, dict[str, bool]]:
+    """A control plane that hands out ``batches`` on ordinary polls and ``filtered`` on probe-only
+    polls, a survey that runs until released, and a probe that answers at once."""
+    posts = _survey_posts(monkeypatch)
+    polls = _Polls()
+    release = asyncio.Event()
+    state = {"surveying": False}
+
+    async def _poll(_s, _t, *, task_type=None):
+        polls.calls.append((task_type, state["surveying"]))
+        source = filtered if task_type else batches
+        return source.pop(0) if source else []
+
+    async def _survey(_request, **_kwargs):
+        state["surveying"] = True
+        try:
+            await release.wait()
+        finally:
+            state["surveying"] = False
+        return main.network_survey.NetworkSurveyResult()
+
+    async def _probe(request, **_kwargs):
+        return main.network_probe.NetworkProbeResult(probe_id=request.probe_id)
+
+    monkeypatch.setattr(main.control_plane, "poll_tasks", _poll)
+    monkeypatch.setattr(main.network_survey, "run_survey", _survey)
+    monkeypatch.setattr(main.network_probe, "run_probe", _probe)
+    monkeypatch.setattr(main.settings, "networks", "")
+    monkeypatch.setitem(main._cadence, "poll", 0.001)
+    return posts, polls, release, state
+
+
+async def test_a_probe_is_claimed_and_run_while_a_survey_is_in_progress(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # given a control plane that can filter, a survey in hand and a probe queued behind it
+    main._probe_poll["on"] = True
+    posts, polls, release, state = _lane_world(
+        monkeypatch,
+        batches=[[_survey_task({"cidrs": ["10.5.0.0/24"]})]],
+        filtered=[[], [_probe_task(_PROBE)]],
+    )
+    contacts: list[bool] = []
+    monkeypatch.setattr(main, "_record_contact", lambda: contacts.append(state["surveying"]))
+
+    loop = asyncio.create_task(main._poll_loop(AgentState(agent_id="agent-1", agent_token="tok")))
+    try:
+        await _until(lambda: posts.probes)
+
+        # then the probe is done while the survey still runs
+        assert state["surveying"] and posts.completed == []
+        release.set()
+        await _until(lambda: posts.completed)
+    finally:
+        loop.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await loop
+
+    assert posts.probes[0]["probe_id"] == "probe-1"
+    # while the survey ran, every poll asked for probes only, and each one fed the watchdog
+    assert polls.calls[0] == (None, False)
+    assert all(task_type == "network_probe" for task_type, running in polls.calls if running)
+    assert sum(contacts) >= 2
+
+
+async def test_against_an_older_control_plane_nothing_is_claimed_while_a_survey_runs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # given a control plane that never said probe_poll
+    posts, polls, release, state = _lane_world(
+        monkeypatch, batches=[[_survey_task({"cidrs": ["10.5.0.0/24"]})]], filtered=[]
+    )
+
+    loop = asyncio.create_task(main._poll_loop(AgentState(agent_id="agent-1", agent_token="tok")))
+    try:
+        await _until(lambda: state["surveying"])
+        await asyncio.sleep(0.05)  # many poll intervals
+
+        # then the loop waits on the survey exactly as it always has, asking for nothing
+        assert polls.calls == [(None, False)]
+        release.set()
+        await _until(lambda: len(polls.calls) > 1)
+    finally:
+        loop.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await loop
+
+    assert all(task_type is None for task_type, _ in polls.calls)
+    assert len(posts.completed) == 1
+
+
+async def test_a_probe_in_an_ordinary_poll_runs_in_its_own_lane_beside_the_batch(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # given one ordinary poll that hands out a survey and a probe together, on an older control
+    # plane whose batch runs inline
+    posts, _polls, release, state = _lane_world(
+        monkeypatch,
+        batches=[[_survey_task({"cidrs": ["10.5.0.0/24"]}), _probe_task(_PROBE)]],
+        filtered=[],
+    )
+
+    loop = asyncio.create_task(main._poll_loop(AgentState(agent_id="agent-1", agent_token="tok")))
+    try:
+        await _until(lambda: posts.probes)
+        assert state["surveying"]  # the probe did not wait for the survey
+        release.set()
+        await _until(lambda: posts.completed)
+    finally:
+        loop.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await loop
+
+
+async def test_other_work_a_filtered_poll_returns_runs_after_the_batch_in_hand(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    main._probe_poll["on"] = True
+    ran: list[str] = []
+    release = asyncio.Event()
+
+    async def _poll(_s, _t, *, task_type=None):
+        if task_type is None and not ran:
+            return [{"id": "t1", "target_network": "10.0.0.0/24"}]
+        if task_type:
+            return [{"id": "t2", "target_network": "10.0.1.0/24"}]  # ignoring the filter
+        return []
+
+    async def _run_task(_token: str, task: dict) -> None:
+        ran.append(task["id"])
+        if task["id"] == "t1":
+            await release.wait()
+
+    monkeypatch.setattr(main.control_plane, "poll_tasks", _poll)
+    monkeypatch.setattr(main, "_run_task", _run_task)
+    monkeypatch.setitem(main._cadence, "poll", 0.001)
+
+    loop = asyncio.create_task(main._poll_loop(AgentState(agent_id="agent-1", agent_token="tok")))
+    try:
+        await _until(lambda: ran == ["t1"])
+        await asyncio.sleep(0.02)
+        assert ran == ["t1"]  # never two batches at once
+        release.set()
+        await _until(lambda: "t2" in ran)
+    finally:
+        loop.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await loop
+
+    assert ran[:2] == ["t1", "t2"]
+
+
+async def test_a_background_batch_that_fails_is_reported_like_a_failed_poll(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    main._probe_poll["on"] = True
+    batches = [[{"id": "t1", "target_network": "10.0.0.0/24"}]]
+
+    async def _poll(_s, _t, *, task_type=None):
+        return batches.pop(0) if batches and task_type is None else []
+
+    async def _run_task(_token: str, _task: dict) -> None:
+        raise RuntimeError("complete post refused")
+
+    monkeypatch.setattr(main.control_plane, "poll_tasks", _poll)
+    monkeypatch.setattr(main, "_run_task", _run_task)
+    monkeypatch.setitem(main._cadence, "poll", 0.001)
+
+    with caplog.at_level(logging.WARNING, logger="ares.agent"):
+        loop = asyncio.create_task(
+            main._poll_loop(AgentState(agent_id="agent-1", agent_token="tok"))
+        )
+        try:
+            await _until(lambda: "complete post refused" in caplog.text)
+        finally:
+            loop.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await loop
+
+    assert "task poll failing (attempt 1): complete post refused" in caplog.text
+
+
+async def test_a_pause_hands_back_the_running_probe_and_those_waiting_for_the_lane(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    posts = _survey_posts(monkeypatch)
+    probing = asyncio.Event()
+    calls: list[str] = []
+
+    async def _stuck(request, **_kwargs):
+        calls.append(request.probe_id)
+        probing.set()
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(main.network_probe, "run_probe", _stuck)
+    monkeypatch.setattr(main.settings, "networks", "")
+    lanes = main._Lanes("tok")
+
+    lanes.start_probes([_probe_task(_PROBE, "p1"), _probe_task(_PROBE, "p2")])
+    await probing.wait()
+    main._paused.set()
+    await _until(lambda: len(posts.released) == 2)
+    await lanes.close()
+
+    assert calls == ["probe-1"]  # one probe at a time: the second never started
+    assert posts.released == ["p1", "p2"]
+
+
+async def test_a_probe_claimed_again_while_this_agent_holds_it_runs_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ran: list[str] = []
+    release = asyncio.Event()
+
+    async def _run_task(_token: str, task: dict) -> None:
+        ran.append(task["id"])
+        await release.wait()
+
+    monkeypatch.setattr(main, "_run_task", _run_task)
+    lanes = main._Lanes("tok")
+
+    lanes.start_probes([_probe_task(_PROBE, "p1")])
+    lanes.start_probes([_probe_task(_PROBE, "p1")])
+    await _until(lambda: ran)
+    release.set()
+    await lanes.close()
+
+    assert ran == ["p1"]
 
 
 # --- scan scope: the agent checks the destination it was told to scan ---------------------------

@@ -2,8 +2,8 @@
 domain controllers by DNS SRV, scope, budget, and the shape of the body ares parses.
 
 Nothing here touches a real network. An autouse fixture replaces every way the survey could send a
-packet (the sweep's connect, the reach test's connect, PTR, NetBIOS, the system resolver) with one
-that fails the test, and each test installs the stand-in it means to use.
+packet (the sweep's connect, the reach test's connect, PTR, NetBIOS, the system resolver, a UDP
+check's socket) with one that fails the test, and each test installs the stand-in it means to use.
 """
 
 from __future__ import annotations
@@ -23,7 +23,7 @@ import dns.rdatatype
 import dns.resolver
 import pytest
 
-from agent import dial_guard, identify, network_survey, scan
+from agent import dial_guard, identify, network_survey, scan, udp_checks
 from agent.network_survey import (
     DEFAULT_SURVEY_TCP_PORTS,
     NetworkSurveyRequest,
@@ -35,6 +35,7 @@ from agent.network_survey import (
     run_survey,
 )
 from agent.reach_test import ReachOutcome
+from agent.udp_checks import UdpCheckResult, UdpService, UdpState
 
 _NET = ipaddress.IPv4Network
 
@@ -50,11 +51,15 @@ def _nothing_leaves_the_box(monkeypatch: pytest.MonkeyPatch) -> None:
     def _no_resolver() -> object:
         raise AssertionError("the test used the system resolver")
 
+    async def _no_socket(_factory: object, *, remote: object) -> object:
+        raise AssertionError(f"the test opened a UDP socket (remote={remote}) without a stand-in")
+
     monkeypatch.setattr(scan, "_connect", _no_connect)
     monkeypatch.setattr(dial_guard, "open_vetted", _no_connect)
     monkeypatch.setattr(identify, "reverse_dns", _no_name)
     monkeypatch.setattr(identify, "netbios_name", _no_name)
     monkeypatch.setattr(network_survey, "_system_resolver", _no_resolver)
+    monkeypatch.setattr(udp_checks, "_open_datagram", _no_socket)
 
 
 def _topology(
@@ -677,6 +682,7 @@ async def test_the_complete_body_has_exactly_the_contracts_shape(
             "filtered_count": 1,
             "netbios_name": None,
             "ptr_name": None,
+            "udp_services": [],
         }
     ]
     assert body["domain_controllers"] == [
@@ -694,3 +700,172 @@ async def test_the_complete_body_has_exactly_the_contracts_shape(
     assert {a["outcome"] for a in test["attempts"]} == {"timeout"}
     assert list(body["refused_cidrs"]) == ["192.168.9.0/24"]
     assert body["hosts_scanned"] == 2
+
+
+# --- UDP checks inside a survey (ARES-2635) -----------------------------------------------------
+
+
+def test_a_request_names_its_udp_checks_once_each_and_is_not_intrusive_by_default() -> None:
+    request = parse_request({"cidrs": ["10.5.0.0/24"], "udp": ["ssdp", "ntp", "ssdp"]})
+
+    assert request.udp == (UdpService.SSDP, UdpService.NTP)
+    assert request.intrusive is False
+    assert parse_request({"cidrs": ["10.5.0.0/24"]}).udp == ()
+    intrusive = parse_request({"cidrs": ["10.5.0.0/24"], "udp": ["snmp"], "intrusive": True})
+    assert intrusive.udp == (UdpService.SNMP,)
+
+
+@pytest.mark.parametrize(
+    ("survey", "fragment"),
+    [
+        pytest.param(
+            {"cidrs": ["10.5.0.0/24"], "udp": ["dns"]},
+            "'ntp', 'ipmi', 'ssdp' or 'snmp'",
+            id="unknown-check",
+        ),
+        pytest.param(
+            {"cidrs": ["10.5.0.0/24"], "udp": ["snmp"]}, "intrusive", id="snmp-not-intrusive"
+        ),
+        pytest.param(
+            {"cidrs": ["10.5.0.0/24"], "udp": ["snmp"], "intrusive": "yes"},
+            "boolean",
+            id="intrusive-not-a-bool",
+        ),
+        pytest.param({"cidrs": ["10.5.0.0/24"], "udp": "ntp"}, "udp", id="udp-not-a-list"),
+    ],
+)
+def test_a_udp_request_this_agent_will_not_run_is_refused(survey: object, fragment: str) -> None:
+    with pytest.raises(SurveyRequestError) as raised:
+        parse_request(survey)
+
+    assert fragment in str(raised.value)
+
+
+def _udp_answers(
+    sent: list[tuple[str, UdpService, bool]], *, open_on: set[tuple[str, UdpService]]
+) -> udp_checks.Check:
+    async def check(
+        ip: str, service: UdpService, *, intrusive: bool, timeout: float
+    ) -> UdpCheckResult:
+        sent.append((ip, service, intrusive))
+        state = UdpState.OPEN if (ip, service) in open_on else UdpState.NO_RESPONSE
+        return UdpCheckResult(port=udp_checks.PORTS[service], service=service, state=state)
+
+    return check
+
+
+async def test_udp_checks_go_to_the_hosts_that_answered_and_ride_on_each_host(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # given a /28 where .10 serves 80 and .11 only refuses 22; nothing else answers
+    states = {("10.5.0.11", 22): "closed", ("10.5.0.10", 80): "open"}
+    monkeypatch.setattr(scan, "_connect", _topology(states, []))
+    sent: list[tuple[str, UdpService, bool]] = []
+    request = parse_request(
+        {
+            "cidrs": ["10.5.0.0/28"],
+            "tcp_ports": [22, 80],
+            "udp": ["ntp", "snmp"],
+            "intrusive": True,
+        }
+    )
+
+    result = await run_survey(
+        request,
+        authorize=_authorize_inside("10.0.0.0/8"),
+        reach_ceiling=None,
+        sweep=_QUIET,
+        udp_check=_udp_answers(sent, open_on={("10.5.0.10", UdpService.NTP)}),
+    )
+
+    # then only the two answering hosts are checked, the one with an open port first
+    assert sent == [
+        ("10.5.0.10", UdpService.NTP, True),
+        ("10.5.0.10", UdpService.SNMP, True),
+        ("10.5.0.11", UdpService.NTP, True),
+        ("10.5.0.11", UdpService.SNMP, True),
+    ]
+    hosts = {h.ip: h for h in result.hosts}
+    assert [(u.service, u.state) for u in hosts["10.5.0.10"].udp_services] == [
+        (UdpService.NTP, UdpState.OPEN),
+        (UdpService.SNMP, UdpState.NO_RESPONSE),
+    ]
+    assert result.budget_exhausted is False
+    wire = result.as_wire()
+    assert wire["version"] == 1  # the field is additive, so the wire version stays
+    assert wire["hosts"][0]["udp_services"][0] == {
+        "port": 123,
+        "service": "ntp",
+        "state": "open",
+        "detail": None,
+    }
+
+
+async def test_a_survey_with_no_answering_host_sends_no_udp_check(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(scan, "_connect", _topology({}, []))
+    sent: list[tuple[str, UdpService, bool]] = []
+
+    result = await run_survey(
+        parse_request({"cidrs": ["10.5.0.0/29"], "tcp_ports": [80], "udp": ["ipmi"]}),
+        authorize=_authorize_inside("10.0.0.0/8"),
+        reach_ceiling=None,
+        sweep=_QUIET,
+        udp_check=_udp_answers(sent, open_on=set()),
+    )
+
+    assert sent == [] and result.hosts == []
+
+
+async def test_the_sweep_leaves_the_udp_checks_their_share_of_the_budget(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    budgets: list[float] = []
+
+    async def _scan(
+        _cidr: str, _ports: object, *, budget_seconds: float, **_kwargs: object
+    ) -> list[dict]:
+        budgets.append(budget_seconds)
+        return []
+
+    monkeypatch.setattr(scan, "scan_cidr", _scan)
+    for udp in ([], ["ntp"]):
+        await run_survey(
+            parse_request({"cidrs": ["10.5.0.0/24"], "budget_seconds": 600, "udp": udp}),
+            authorize=_authorize_inside("10.0.0.0/8"),
+            reach_ceiling=None,
+            sweep=_QUIET,
+            clock=lambda: 0.0,
+        )
+
+    assert budgets == [600.0, 540.0]
+
+
+async def test_udp_checks_the_budget_cuts_short_say_so(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(scan, "_connect", _topology({("10.5.0.1", 80): "open"}, []))
+    now = [0.0]
+
+    async def slow(ip: str, service: UdpService, *, intrusive: bool, timeout: float):
+        now[0] += 30.0  # each check takes half the budget
+        return UdpCheckResult(port=udp_checks.PORTS[service], service=service, state=UdpState.OPEN)
+
+    result = await run_survey(
+        parse_request(
+            {
+                "cidrs": ["10.5.0.0/30"],
+                "tcp_ports": [80],
+                "udp": ["ntp", "ipmi", "ssdp"],
+                "budget_seconds": 60,
+            }
+        ),
+        authorize=_authorize_inside("10.0.0.0/8"),
+        reach_ceiling=None,
+        sweep=_QUIET,
+        clock=lambda: now[0],
+        udp_check=slow,
+    )
+
+    (host,) = result.hosts
+    assert [u.service for u in host.udp_services] == [UdpService.NTP, UdpService.IPMI]
+    assert result.budget_exhausted is True

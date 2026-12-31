@@ -245,8 +245,8 @@ export PROJECT=<project-id> REGION=<region> NETWORK=<vpc-name> SUBNET=<subnet-na
 export ARES_TOKEN=<your-registration-token>
 
 # verify both images, and write the digests cosign checked to .env
-curl -fsSLO https://raw.githubusercontent.com/assailai/docker-agent-ares/v3.20.0/scripts/verify-images.sh
-ARES_VERSION=3.20.0 bash verify-images.sh && . ./.env
+curl -fsSLO https://raw.githubusercontent.com/assailai/docker-agent-ares/v3.21.0/scripts/verify-images.sh
+ARES_VERSION=3.21.0 bash verify-images.sh && . ./.env
 
 gcloud config set project "$PROJECT"
 gcloud services enable run.googleapis.com compute.googleapis.com secretmanager.googleapis.com \
@@ -370,8 +370,8 @@ with version 7.4 or later of the `google` provider. First check the images, wher
 Podman. This prints the two digests to use:
 
 ```bash
-curl -fsSLO https://raw.githubusercontent.com/assailai/docker-agent-ares/v3.20.0/scripts/verify-images.sh
-ARES_VERSION=3.20.0 bash verify-images.sh && cat .env
+curl -fsSLO https://raw.githubusercontent.com/assailai/docker-agent-ares/v3.21.0/scripts/verify-images.sh
+ARES_VERSION=3.21.0 bash verify-images.sh && cat .env
 ```
 
 Then add this to your configuration and apply it:
@@ -383,7 +383,7 @@ variable "ares_token" {
 }
 
 module "ares_agent" {
-  source = "github.com/assailai/docker-agent-ares//deploy/cloudrun?ref=v3.20.0"
+  source = "github.com/assailai/docker-agent-ares//deploy/cloudrun?ref=v3.21.0"
 
   project       = "<project-id>"
   region        = "<region>"
@@ -587,7 +587,7 @@ hosts are reported with their ports and without a name; the port results are nev
 A Network Assessment is an internal network pentest launched in Ares, with every packet leaving
 from this agent. Before it starts, Ares sends the agent one **survey** task, which runs within the
 time budget the run sets (30 minutes for a balanced run, 60 for a thorough one) and reports raw
-results in four parts:
+results in up to five parts:
 
 1. **A TCP connect sweep** of the ranges you assessed. For every address that answered, the agent
    reports the ports that accepted a connection, the ports that refused one, and a count of the
@@ -602,6 +602,22 @@ results in four parts:
    connection attempt per address and port, never retried. With no hosts named, the agent tries
    an even spread of addresses across the range; with hosts named, it tries those plus three
    addresses you did not name, so a firewall that answers for every address shows up as one.
+5. **UDP service checks**, when the run asks for them: one short exchange per check with every
+   host that answered the sweep, hosts with an open port first. They run last, and the final
+   tenth of the time budget is held back for them.
+
+   | Check | Port | What the agent sends | What it reports |
+   |---|---|---|---|
+   | NTP | 123 | An NTP control query (mode 6 READVAR) and a monitor list request (mode 7 MON_GETLIST, the query behind NTP amplification) | The server's version and system, and how many monitor list entries it returned |
+   | IPMI | 623 | An IPMI 1.5 Get Channel Authentication Capabilities request over RMCP. It never opens a session, so no user name or password is sent | IPMI 2.0 or 1.5 only, whether anonymous login and null user names are on, and the authentication types offered |
+   | SSDP | 1900 | One M-SEARCH sent straight to the host, never to the multicast group | The `SERVER` header of the reply |
+   | SNMP | 161 | One SNMPv2c GET of `sysDescr.0` with the community `public` | The system description |
+
+   SNMP tries a default credential, so the agent runs it only when the run is marked intrusive and
+   refuses the request otherwise. Each check reports `open` (the host answered), `closed` (the
+   host said the port is unreachable) or `no_response`. A UPnP device often answers SSDP from a
+   different port, so SSDP listens for a reply from any port of that host and is never reported
+   `closed`.
 
 **The agent reports what each socket said, and nothing more. Whether a must-not-reach pair was
 reached, blocked or could not be told is decided by Ares, not by the agent**, so the rules can
@@ -628,13 +644,35 @@ the tunnel cannot open a connection it now tells Ares why (refused, timed out, n
 this agent's own rules, or a failed lookup), so a scan through it can tell a closed port from a
 filtered one.
 
-The survey sends TCP connects, DNS queries to this host's resolver and NetBIOS node-status
-queries, and nothing else: no client name, no user agent, nothing that identifies the product. If
-the time budget runs out, the survey reports what it finished and says it was cut short.
+**Probes during the run.** While an assessment runs, Ares can ask the agent for a small, targeted
+**probe**: up to 16 hosts, up to 32 TCP ports and any of the UDP checks above, finished within at
+most 120 seconds. Each probe carries the assessed ranges and must-not-reach rules it may act
+within, and the agent sorts every host by them:
+
+- **A host inside an assessed range** (held to the assessed-range rule above) gets every TCP port
+  and UDP check the probe asks for.
+- **A host inside a must-not-reach range** (held to the must-not-reach rule above) gets one TCP
+  connection attempt on each port that rule names, and no UDP checks.
+- **Any other host is not touched**, nor is any address the agent never dials.
+
+The agent reports what each TCP attempt said and how long it took, what each UDP check got back,
+and every host, port or check it did not try, with the reason (including anything the time budget
+did not reach).
+
+Probes run in a lane of their own, one at a time, so a probe is answered while a survey or a scan
+is still running. While other work runs, the agent asks Ares for probes alone, and only when Ares
+says on the heartbeat that it can hand them out; against a control plane that does not say so, the
+agent polls exactly as before. Pausing the agent hands a probe back like any other task.
+
+The survey and probes send TCP connects, DNS queries to this host's resolver, NetBIOS node-status
+queries and the UDP checks above, and nothing else: no client name, no user agent, nothing that
+identifies the product, and a fresh random id in every request whose protocol allows one. If the
+time budget runs out, the survey reports what it finished and says it was cut short.
 
 Agents older than 3.20.0 cannot run a survey, and Ares will not launch a Network Assessment on
 one. From 3.20.0 an agent also refuses any task type it does not recognise, rather than treating
-it as a scan.
+it as a scan. UDP checks and probes need 3.21.0: an older agent runs the survey without the UDP
+checks, and Ares answers a probe for one with "update the agent".
 
 ### Volume
 
